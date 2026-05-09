@@ -71,6 +71,7 @@ export function AddTransactionDialog({
   const [saving, setSaving] = React.useState(false)
   const [scanning, setScanning] = React.useState(false)
   const [scanStatus, setScanStatus] = React.useState<"idle" | "success" | "error" | "low-confidence">("idle")
+  const [scanErrorMsg, setScanErrorMsg] = React.useState<string>("")
   const [createBudget, setCreateBudget] = React.useState(false)
   const [createTimelessBudget, setCreateTimelessBudget] = React.useState(true)
 
@@ -154,6 +155,7 @@ export function AddTransactionDialog({
       setForm(emptyForm)
       setErrors({})
       setScanStatus("idle")
+      setScanErrorMsg("")
       setCreateBudget(false)
       setCreateTimelessBudget(true)
       setOpen(false)
@@ -170,6 +172,7 @@ export function AddTransactionDialog({
       setForm(emptyForm)
       setErrors({})
       setScanStatus("idle")
+      setScanErrorMsg("")
       setCreateBudget(false)
       setCreateTimelessBudget(true)
     }
@@ -181,6 +184,7 @@ export function AddTransactionDialog({
     e.target.value = ""
     setScanning(true)
     setScanStatus("idle")
+    setScanErrorMsg("")
     try {
       const result = await scanReceipt(file)
       let parsedDate: Date | undefined
@@ -200,8 +204,9 @@ export function AddTransactionDialog({
         status: prev.status,
       }))
       setScanStatus(result.confidence === "low" ? "low-confidence" : "success")
-    } catch (err) {
+    } catch (err: any) {
       console.error("Camera scan failed:", err)
+      setScanErrorMsg(err?.message || "AI scan unavailable, please fill manually")
       setScanStatus("error")
     } finally {
       setScanning(false)
@@ -214,6 +219,7 @@ export function AddTransactionDialog({
     e.target.value = ""
     setScanning(true)
     setScanStatus("idle")
+    setScanErrorMsg("")
     try {
       if (files.length > 1) {
         const allResults: Array<{ file: string; transactions: any[] }> = []
@@ -228,7 +234,11 @@ export function AddTransactionDialog({
           }
         }
         setScanning(false)
-        if (!allResults.length) { setScanStatus("error"); return }
+        if (!allResults.length) {
+          setScanErrorMsg("AI scan unavailable, please fill manually")
+          setScanStatus("error")
+          return
+        }
         const seedMessage = buildBulkMessage(allResults)
         setOpen(false)
         onNavigateToAI?.(seedMessage)
@@ -237,7 +247,11 @@ export function AddTransactionDialog({
 
       const result = await scanReceiptMulti(files[0])
       setScanning(false)
-      if (!result.transactions.length) { setScanStatus("error"); return }
+      if (!result.transactions.length) {
+        setScanErrorMsg("AI scan unavailable, please fill manually")
+        setScanStatus("error")
+        return
+      }
 
       if (result.transactions.length > 1) {
         const seedMessage = buildBulkMessage([{ file: files[0].name, transactions: result.transactions }])
@@ -264,10 +278,12 @@ export function AddTransactionDialog({
         status: prev.status,
       }))
       setScanStatus(result.confidence === "low" ? "low-confidence" : "success")
-    } catch (err) {
-      console.error("[import-media] Failed:", err)
-      setScanning(false)
+    } catch (err: any) {
+      console.error("Media import scan failed:", err)
+      setScanErrorMsg(err?.message || "AI scan unavailable, please fill manually")
       setScanStatus("error")
+    } finally {
+      setScanning(false)
     }
   }
 
@@ -307,7 +323,7 @@ export function AddTransactionDialog({
           {scanStatus === "error" && (
             <div className="flex items-center gap-2.5 rounded-lg bg-red-500/10 border border-red-500/20 px-3.5 py-2.5 text-xs text-red-400">
               <div className="size-5 rounded-full bg-red-500/15 flex items-center justify-center shrink-0 text-red-400 font-bold text-[10px]">✕</div>
-              Could not read receipt. Please fill in manually.
+              {scanErrorMsg || "AI scan unavailable, please fill manually."}
             </div>
           )}
 

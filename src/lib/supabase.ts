@@ -1,10 +1,17 @@
 // src/lib/supabase.ts
 import { createClient } from "@supabase/supabase-js"
 
-const supabaseUrl  = import.meta.env.VITE_SUPABASE_URL  as string
-const supabaseKey  = import.meta.env.VITE_SUPABASE_ANON_KEY as string
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string
+const supabaseKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string
 
-export const supabase = createClient(supabaseUrl, supabaseKey)
+if (!supabaseUrl || !supabaseKey) {
+  console.warn("⚠️ FinEase: Missing VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY in environment variables.")
+}
+
+export const supabase = createClient(
+  supabaseUrl || "https://placeholder.supabase.co",
+  supabaseKey || "placeholder-anon-key"
+)
 
 let scopedUid: string | null = null
 let scopeInFlight: Promise<void> | null = null
@@ -38,8 +45,15 @@ export async function getScopedSupabase(
   }
 
   const nextScope = (async () => {
-    const { error } = await supabase.rpc("set_uid", { uid: firebaseUid })
-    if (error) throw error
+    try {
+      const { error } = await supabase.rpc("set_uid", { uid: firebaseUid })
+      if (error) {
+        // If set_uid function is not defined in Postgres, log info instead of breaking app
+        console.warn("Notice: set_uid RPC error (run supabase_schema.sql if using RLS):", error.message)
+      }
+    } catch (rpcErr) {
+      console.warn("Notice: set_uid RPC failed:", rpcErr)
+    }
     scopedUid = firebaseUid
     lastScopedAt = Date.now()
   })()
@@ -71,6 +85,6 @@ export function startSupabaseKeepAlive() {
 
   const threeDaysMs = 3 * 24 * 60 * 60 * 1000
   setInterval(() => {
-    void supabase.from("user_profiles").select("id").limit(1)
+    void supabase.from("user_profiles").select("firebase_uid").limit(1)
   }, threeDaysMs)
 }

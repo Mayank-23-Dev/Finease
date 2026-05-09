@@ -43,6 +43,9 @@ const COMING_SOON = [
   { icon: FileText, label: "Export report"    },
 ]
 
+
+
+
 type ScanState =
   | { status: "idle" }
   | { status: "scanning"; current: number; total: number }
@@ -103,8 +106,6 @@ export function ChatInput({ onSend, loading, guidedStep, onStartGuided, onStartB
   }
 
   // ── Single receipt handler — camera input ────────────────────────────────
-  // Uses scanReceiptMulti so it can detect if the receipt has multiple transactions.
-  // If only 1 is found → log as single. If multiple → send as bulk import.
   const handleReceiptCamera = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
@@ -133,10 +134,11 @@ export function ChatInput({ onSend, loading, guidedStep, onStartGuided, onStartB
       } else {
         onSend(buildBulkMessage([{ file: file.name, transactions: result.transactions }]))
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error("[chat-input] Camera scan failed:", err)
-      setScanState({ status: "error", message: err instanceof Error ? err.message : "Could not read receipt" })
-      setTimeout(() => setScanState({ status: "idle" }), 3000)
+      const msg = err?.message || "AI scan unavailable, please fill manually"
+      setScanState({ status: "error", message: msg })
+      setTimeout(() => setScanState({ status: "idle" }), 4000)
     }
   }
 
@@ -165,7 +167,9 @@ export function ChatInput({ onSend, loading, guidedStep, onStartGuided, onStartB
     setScanState({ status: "idle" })
 
     if (!allResults.length) {
-      onSend("I scanned the screenshots but couldn't extract any transactions. Please try again with clearer images.")
+      setScanState({ status: "error", message: "AI scan unavailable, please fill manually" })
+      setTimeout(() => setScanState({ status: "idle" }), 4000)
+      onSend("I tried scanning the receipts but the AI scan service was unavailable. Can you help me log them manually?")
       return
     }
 

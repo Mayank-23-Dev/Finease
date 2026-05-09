@@ -18,7 +18,13 @@ export default function ProtectedRoute({
   }
 
   if (!user) {
-    return <Navigate to="/" replace />  // ← changed from /login to /
+    return <Navigate to="/login" replace />
+  }
+
+  // If email/password user is not verified, redirect to login
+  const isGoogle = user.providerData?.some((p) => p.providerId === "google.com")
+  if (!user.emailVerified && !isGoogle) {
+    return <Navigate to="/login?unverified=true" replace />
   }
 
   return <>{children}</>

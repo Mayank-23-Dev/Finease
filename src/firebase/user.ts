@@ -10,6 +10,9 @@ import { supabase, getScopedSupabase } from "@/lib/supabase"
 
 export const getCurrentUser = (): Promise<User | null> => {
   return new Promise((resolve) => {
+    if (auth.currentUser) {
+      return resolve(auth.currentUser)
+    }
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       unsubscribe()
       resolve(user)
@@ -40,24 +43,71 @@ export type UserProfile = {
   profile_pic:          string | null
 }
 
-/** Fetch the Supabase profile for the current Firebase user */
-export const getUserProfile = async (): Promise<UserProfile | null> => {
-  const uid = await getUserUID()
+/** Fetch the Supabase profile for the current or specified Firebase user */
+export const getUserProfile = async (specificUid?: string | null): Promise<UserProfile | null> => {
+  const uid = specificUid || (await getUserUID())
   if (!uid) return null
 
-  // ensure set_uid is called before the query
+  // Ensure scoped supabase context
   await getScopedSupabase(uid)
 
   const { data, error } = await supabase
     .from("user_profiles")
     .select("*")
     .eq("firebase_uid", uid)
-    .single()
+    .maybeSingle()
 
   if (error) {
-    console.error("getUserProfile error:", error.message)
+    console.warn("getUserProfile notice:", error.message)
     return null
   }
+  return data
+}
+
+/**
+ * Ensure a user profile exists in Supabase for the authenticated user.
+ * Attempts the upsert RPC, with fallback to direct table upsert.
+ */
+export const ensureUserProfile = async (
+  uid: string,
+  fullName?: string | null,
+  email?: string | null
+): Promise<UserProfile | null> => {
+  if (!uid) return null
+  await getScopedSupabase(uid)
+
+  const nameToUse = fullName?.trim() || email?.split("@")[0] || "User"
+
+  // 1. Try RPC upsert_user_profile
+  try {
+    const { error: rpcError } = await supabase.rpc("upsert_user_profile", {
+      p_uid: uid,
+      p_full_name: nameToUse,
+    })
+    if (!rpcError) {
+      return await getUserProfile(uid)
+    }
+  } catch {
+    // Fall back to direct upsert
+  }
+
+  // 2. Direct table upsert fallback
+  const { data, error } = await supabase
+    .from("user_profiles")
+    .upsert(
+      {
+        firebase_uid: uid,
+        full_name: nameToUse,
+      },
+      { onConflict: "firebase_uid" }
+    )
+    .select()
+    .maybeSingle()
+
+  if (error) {
+    console.warn("ensureUserProfile notice:", error.message)
+  }
+
   return data
 }
 
@@ -68,15 +118,19 @@ export const updateUserProfile = async (
   const uid = await getUserUID()
   if (!uid) throw new Error("User not logged in")
 
-  // ensure set_uid is called before the query
   await getScopedSupabase(uid)
 
   const { data, error } = await supabase
     .from("user_profiles")
-    .update(updates)
-    .eq("firebase_uid", uid)
+    .upsert(
+      {
+        firebase_uid: uid,
+        ...updates,
+      },
+      { onConflict: "firebase_uid" }
+    )
     .select()
-    .single()
+    .maybeSingle()
 
   if (error) throw error
   return data
