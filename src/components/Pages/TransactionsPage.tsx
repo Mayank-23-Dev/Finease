@@ -57,6 +57,7 @@ export default function TransactionsPage() {
   const handleAddTransaction = async (input: TransactionInput) => {
     const result = await addTransaction(input)
     if (result?.error) console.error("Failed to add transaction:", result.error)
+    return result
   }
 
   const handleEditTransaction = async (id: number, updated: TransactionUpdate) => {
@@ -86,6 +87,7 @@ export default function TransactionsPage() {
           <AddTransactionDialog
             onAdd={handleAddTransaction}
             budgetCategories={budgetCategories}
+            budgetRows={budgets}
             onAddBudget={addBudget}
             onNavigateToAI={handleNavigateToAI}
           />
@@ -103,6 +105,7 @@ export default function TransactionsPage() {
             onEdit={handleEditTransaction}
             onDelete={handleDeleteTransaction}
             budgetCategories={budgetCategories}
+            budgetRows={budgets}
           />
         )}
       </div>

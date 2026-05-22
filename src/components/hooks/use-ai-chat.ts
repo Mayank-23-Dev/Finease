@@ -1,25 +1,48 @@
-// src/components/hooks/use-ai-chat.ts
-import { useState }          from "react"
+import { useState } from "react"
 import type { Dispatch, SetStateAction } from "react"
-import { format }            from "date-fns"
-import type { Transaction }  from "@/components/hooks/use-transactions"
-import type { Budget }       from "@/components/hooks/use-budgets"
-import { useAITransaction }  from "@/components/hooks/use-ai-transaction"
+import { format } from "date-fns"
+import type { Transaction } from "@/components/hooks/use-transactions"
+import type { Budget } from "@/components/hooks/use-budgets"
+import { useAITransaction } from "@/components/hooks/use-ai-transaction"
+import { useAuth } from "@/components/hooks/use-auth"
+import {
+  enhanceMerchant,
+  fallbackMerchantResolution,
+  lookupMerchantMemory,
+  merchantWebFallback,
+  rememberMerchant,
+  type MerchantResolution,
+} from "@/lib/merchant-intelligence"
+import { createFinancialMetrics } from "@/lib/financial-metrics"
+import {
+  classifyAssistantMode,
+  detectLanguageMode,
+  hasTransactionLikeData,
+  isExplicitLoggingRequest,
+  isSmallTalkIntent,
+  localizeByMode,
+  type AssistantMode,
+  type LanguageMode,
+} from "@/lib/chat-language"
 
 export type Message = {
-  id:      string
-  role:    "user" | "assistant"
+  id: string
+  role: "user" | "assistant"
   content: string
 }
 
 type TransactionDraft = {
   transaction: string
-  category:    string
-  amount:      number
-  date:        string
-  type:        string
-  method:      string
-  status:      string
+  category: string
+  amount: number
+  date: string
+  type: string
+  method: string
+  status: string
+  merchantRawInput?: string
+  merchantType?: string
+  merchantTags?: string[]
+  merchantConfidence?: number
 }
 
 export type GuidedStep = "idle" | "name" | "amount" | "category" | "type" | "method" | "confirm" | "done"
@@ -27,311 +50,964 @@ export type GuidedStep = "idle" | "name" | "amount" | "category" | "type" | "met
 type BulkStep = "preview" | "dup-ask"
 
 type BulkState = {
-  step:       BulkStep
-  unique:     Partial<TransactionDraft>[]
+  step: BulkStep
+  unique: Partial<TransactionDraft>[]
   duplicates: Partial<TransactionDraft>[]
 }
 
+type LookupResolveState = {
+  query: string
+  candidateNames: string[]
+}
+
+type LookupResolution =
+  | { kind: "none"; query: string; suggestions: string[] }
+  | { kind: "disambiguate"; query: string; candidateNames: string[] }
+  | { kind: "resolved"; query: string; candidateNames: string[]; rows: Transaction[] }
+
 type TransactionInput = Omit<Transaction, "id" | "firebase_uid" | "created_at">
+type BudgetInput = {
+  category: string
+  amount: number
+  duration: string
+}
+type BudgetDraft = BudgetInput
+type BudgetGuidedStep = "idle" | "category" | "amount" | "duration" | "confirm"
 
 interface Props {
-  transactions:     Transaction[]
-  budgets:          Budget[]
+  transactions: Transaction[]
+  budgets: Budget[]
   onAddTransaction: (t: TransactionInput) => Promise<{ error?: string; data?: Transaction } | undefined>
-  messages:         Message[]
-  setMessages:      Dispatch<SetStateAction<Message[]>>
-  pendingDraft:     Partial<TransactionDraft> | null
-  setPendingDraft:  Dispatch<SetStateAction<Partial<TransactionDraft> | null>>
-  guidedStep:       GuidedStep
-  setGuidedStep:    Dispatch<SetStateAction<GuidedStep>>
+  onAddBudget: (b: BudgetInput) => Promise<{ error?: string; data?: Budget } | undefined>
+  messages: Message[]
+  setMessages: Dispatch<SetStateAction<Message[]>>
+  pendingDraft: Partial<TransactionDraft> | null
+  setPendingDraft: Dispatch<SetStateAction<Partial<TransactionDraft> | null>>
+  guidedStep: GuidedStep
+  setGuidedStep: Dispatch<SetStateAction<GuidedStep>>
+  languageMode: LanguageMode | null
+  setLanguageMode: Dispatch<SetStateAction<LanguageMode | null>>
+  assistantMode: AssistantMode
+  setAssistantMode: Dispatch<SetStateAction<AssistantMode>>
 }
 
-// ── Constants ─────────────────────────────────────────────────────────────────
-const VALID_CATEGORIES = ["Food", "Shopping", "Transport", "Utilities", "Health", "Entertainment", "Subscription", "Income", "Other"]
-const VALID_METHODS    = ["Cash", "UPI", "Bank Transfer", "Credit Card", "Debit Card", "Net Banking"]
+const VALID_CATEGORIES = [
+  "Food",
+  "Shopping",
+  "Transport",
+  "Utilities",
+  "Health",
+  "Entertainment",
+  "Subscription",
+  "Income",
+  "Other",
+] as const
 
-// ── Infer category from name (fallback) ───────────────────────────────────────
-function inferCategory(name: string): string {
-  const n = name.toLowerCase()
-  if (/(food|eat|restaurant|lunch|dinner|breakfast|snack|chai|coffee|swiggy|zomato|banana|apple|vegetable|grocery|groceries|sabzi|mandi|biryani|pizza|burger)/i.test(n)) return "Food"
-  if (/(uber|ola|auto|bus|metro|train|fuel|petrol|diesel|cab|rapido|rickshaw)/i.test(n))                                                                                  return "Transport"
-  if (/(amazon|flipkart|shop|clothes|shoes|shirt|pant|dress|purchase|washing machine|ac|fridge|tv|laptop|mobile)/i.test(n))                                               return "Shopping"
-  if (/(electricity|water|internet|wifi|recharge|bill|gas|broadband|postpaid|excitel|airtel|jio fiber|bsnl)/i.test(n))                                                    return "Utilities"
-  if (/(netflix|jiohotstar|hotstar|disney|prime video|prime|spotify|youtube premium|subscription|ott|zee5|sonyliv|jiocinema|crunchyroll|apple tv|mxplayer|mx player)/i.test(n)) return "Subscription"
-  if (/(doctor|medicine|hospital|pharmacy|health|gym|fitness|apollo|medplus)/i.test(n))                                                                                   return "Health"
-  if (/(movie|game|entertainment|fun|park|show|concert|pvr|inox)/i.test(n))                                                                                               return "Entertainment"
-  if (/(salary|income|received|got|earned|freelance|bonus|dividend|interest|rent received)/i.test(n))                                                                     return "Income"
-  return "Other"
+const VALID_METHODS = [
+  "Cash",
+  "UPI",
+  "Bank Transfer",
+  "Credit Card",
+  "Debit Card",
+  "Net Banking",
+] as const
+
+const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+const GROQ_MODEL = "llama-3.1-8b-instant"
+
+function formatAmount(amount: number): string {
+  return `Rs.${amount.toLocaleString("en-IN")}`
 }
 
-// ── Extract entity name (fallback) ────────────────────────────────────────────
-function extractEntityName(raw: string): string {
-  const text = raw.trim()
-  const brandPatterns: [RegExp, string][] = [
-    [/jio\s*hotstar/i, "JioHotstar"], [/disney\s*\+?\s*hotstar/i, "Disney Hotstar"],
-    [/hotstar/i, "Hotstar"], [/netflix/i, "Netflix"], [/prime\s*video/i, "Prime Video"],
-    [/amazon\s*prime/i, "Amazon Prime"], [/spotify/i, "Spotify"],
-    [/youtube\s*premium/i, "YouTube Premium"], [/jio\s*cinema/i, "JioCinema"],
-    [/zee5/i, "Zee5"], [/sony\s*liv/i, "SonyLiv"], [/apple\s*tv/i, "Apple TV+"],
-    [/crunchyroll/i, "Crunchyroll"], [/swiggy/i, "Swiggy"], [/zomato/i, "Zomato"],
-    [/uber/i, "Uber"], [/ola/i, "Ola"], [/rapido/i, "Rapido"],
-    [/mx\s*player/i, "MX Player"],
-    [/excitel/i, "Excitel"], [/airtel/i, "Airtel"], [/jio\s*fiber/i, "Jio Fiber"],
-    [/bsnl/i, "BSNL"], [/amazon/i, "Amazon"], [/flipkart/i, "Flipkart"],
-    [/apollo/i, "Apollo"], [/medplus/i, "MedPlus"],
-    [/gpay|google\s*pay/i, "Google Pay"], [/phonepe/i, "PhonePe"],
-    [/paytm/i, "Paytm"], [/washing\s*machine/i, "Washing Machine"],
-  ]
-  for (const [re, label] of brandPatterns) { if (re.test(text)) return label }
-
-  const stripped = text
-    .replace(/^(yaar|bhai|bro|dude|hey|ek|koi|ek koi|tha|hai|ka|ki|ke|mera|meri|mere|aur|or|toh|to|so|basically|actually|like|just|please|plz)\s+/gi, "")
-    .replace(/\s+(tha|hai|ka|ki|ke|wala|wali|waala)$/gi, "")
-    .replace(/\b(subscription|subscriptions|transaction|expense|payment|purchase|spending)\s+(tha|hai|ka|ki|ke|of|for|on)\s+/gi, "")
-    .replace(/\b(subscription|subscriptions|transaction|expense|payment)\b/gi, "")
-    .replace(/\b(spent|spend|paid|pay|bought|purchased|got|received|added|logged)\b/gi, "")
-    .replace(/\b(on|for|at|in|via|from|to|of)\b/gi, "")
-    .replace(/\s{2,}/g, " ").trim()
-
-  if (stripped.length >= 2) return stripped.charAt(0).toUpperCase() + stripped.slice(1)
-  return text.charAt(0).toUpperCase() + text.slice(1)
+function isValidCategory(value: unknown): value is (typeof VALID_CATEGORIES)[number] {
+  return typeof value === "string" && VALID_CATEGORIES.includes(value as (typeof VALID_CATEGORIES)[number])
 }
 
-function cleanName(raw: string): string {
-  return raw
-    .replace(/\b(last\s+(?:sunday|monday|tuesday|wednesday|thursday|friday|saturday|week|month))\b/gi, "")
-    .replace(/\b(today|yesterday|just now|this morning|tonight|last night|this evening|few days ago|a week ago)\b/gi, "")
-    .replace(/\s{2,}/g, " ").replace(/[.,]+$/, "").trim()
+function isValidMethod(value: unknown): value is (typeof VALID_METHODS)[number] {
+  return typeof value === "string" && VALID_METHODS.includes(value as (typeof VALID_METHODS)[number])
 }
 
-// ── Free-text intent detection ────────────────────────────────────────────────
-function detectTransactionIntent(msg: string): Partial<TransactionDraft> | null {
-  const text = msg.trim().replace(/\s+/g, " ")
-  const patterns: { re: RegExp; nameFirst: boolean }[] = [
-    { re: /(?:i\s+)?(?:spent|paid|spend|pay|used)\s+(?:rs\.?|₹|inr|rupees?)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:rs\.?|₹|rupees?)?\s+(?:on|for|at|in)\s+(.+?)(?:\s+(?:last\s+\w+|today|yesterday|just now|this morning|tonight|last night))?$/i, nameFirst: false },
-    { re: /(?:add|log|record|track|note)\s+(?:rs\.?|₹|rupees?)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:rs\.?|₹|rupees?)?\s*(?:spend\s+)?(?:on|for|at|in)\s+(.+?)(?:\s+(?:last\s+\w+|today|yesterday|just now))?$/i, nameFirst: false },
-    { re: /(?:rs\.?|₹|inr|rupees?)\s*(\d[\d,]*(?:\.\d+)?)\s*(?:on|for|at|in)\s+(.+?)(?:\s+(?:last\s+\w+|today|yesterday|just now))?$/i, nameFirst: false },
-    { re: /(\d[\d,]*(?:\.\d+)?)\s+(?:rs\.?|₹|inr|rupees?)\s+(?:on|for|at|in)\s+(.+?)(?:\s+(?:last\s+\w+|today|yesterday|just now))?$/i, nameFirst: false },
-    { re: /(?:bought|got|purchased|ordered)\s+(.+?)\s+(?:for|at|worth|costing)\s+(?:rs\.?|₹|inr|rupees?)?\s*(\d[\d,]*(?:\.\d+)?)/i, nameFirst: true },
-    { re: /(.+?)\s+(?:cost|costs|costed|costing)\s+(?:me\s+)?(?:rs\.?|₹|inr|rupees?)?\s*(\d[\d,]*(?:\.\d+)?)/i, nameFirst: true },
-    { re: /(.+?)\s+(?:worth|for)\s+(?:rs\.?|₹|inr|rupees?)\s*(\d[\d,]*(?:\.\d+)?)/i, nameFirst: true },
-    { re: /^(\d[\d,]*(?:\.\d+)?)\s+(?:on|for|at)\s+(.+?)(?:\s+(?:last\s+\w+|today|yesterday|just now))?$/i, nameFirst: false },
-  ]
-  for (const { re, nameFirst } of patterns) {
-    const match = text.match(re)
-    if (!match) continue
-    const rawAmount = nameFirst ? match[2] : match[1]
-    const rawName   = nameFirst ? match[1] : match[2]
-    const amount    = parseFloat(rawAmount.replace(/,/g, ""))
-    if (isNaN(amount) || amount <= 0) continue
-    const name = cleanName(rawName)
-    if (!name || name.length < 2) continue
-    const cap      = name.charAt(0).toUpperCase() + name.slice(1)
-    const category = inferCategory(name)
-    return { transaction: cap, amount, category, type: category === "Income" ? "Credit" : "Debit", date: format(new Date(), "yyyy-MM-dd"), status: "Completed" }
+function safeCategory(value: unknown): string {
+  return isValidCategory(value) ? value : "Other"
+}
+
+function safeMethod(value: unknown): string {
+  return isValidMethod(value) ? value : "Cash"
+}
+
+const BUDGET_INTENT_REGEX =
+  /\b(set|create|add|make|update|adjust|plan|define)\b.*\bbudget\b|\bbudget\b.*\b(set|create|add|make|update|adjust|plan|define)\b/i
+
+const BUDGET_DURATION_OPTIONS = [
+  "monthly",
+  "3months",
+  "6months",
+  "yearly",
+  "timeless",
+] as const
+
+const BUDGET_DURATION_LABELS: Record<(typeof BUDGET_DURATION_OPTIONS)[number], string> = {
+  monthly: "Monthly",
+  "3months": "3 Months",
+  "6months": "6 Months",
+  yearly: "Yearly",
+  timeless: "Timeless",
+}
+
+function parseBudgetAmount(input: string): number | undefined {
+  const explicit = input.match(/(?:amount|limit|budget|cap)\s*(?:of|is|=|to)?\s*(?:₹|rs\.?|inr|rupees?)?\s*(\d[\d,]*(?:\.\d+)?)/i)?.[1]
+  const currency = input.match(/(?:₹|rs\.?|inr|rupees?)\s*(\d[\d,]*(?:\.\d+)?)/i)?.[1]
+  const candidate = explicit ?? currency
+  if (candidate) {
+    const parsed = Number(candidate.replace(/,/g, ""))
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
   }
+
+  const matches = [...input.matchAll(/\b(\d[\d,]*(?:\.\d+)?)\b/g)]
+  for (const match of matches) {
+    const raw = match[1]
+    const amount = Number(raw.replace(/,/g, ""))
+    if (!Number.isFinite(amount) || amount <= 0) continue
+
+    const idx = match.index ?? 0
+    const tail = input.slice(idx, idx + 18).toLowerCase()
+    if (/\b(month|months|year|years|m)\b/.test(tail) && amount <= 24) continue
+    if (amount < 100) continue
+    return amount
+  }
+
+  return undefined
+}
+
+function parseBudgetDuration(input: string): (typeof BUDGET_DURATION_OPTIONS)[number] | undefined {
+  const l = input.toLowerCase()
+  if (/\b(timeless|forever|ongoing|until i remove|no end)\b/.test(l)) return "timeless"
+  if (/\b(yearly|annual|12\s*months?|12m|1\s*year)\b/.test(l)) return "yearly"
+  if (/\b(6\s*months?|6m|half\s*year)\b/.test(l)) return "6months"
+  if (/\b(3\s*months?|3m|quarterly)\b/.test(l)) return "3months"
+  if (/\b(monthly|month|every month)\b/.test(l)) return "monthly"
+  return undefined
+}
+
+function toTitleCase(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => w[0].toUpperCase() + w.slice(1))
+    .join(" ")
+}
+
+function extractBudgetCategory(input: string): string | undefined {
+  const known = VALID_CATEGORIES.find((c) =>
+    new RegExp(`\\b${c.toLowerCase()}\\b`, "i").test(input)
+  )
+  if (known) return known
+
+  const fromFor = input.match(/\bfor\s+([a-z][a-z\s&-]{1,32})/i)?.[1]
+  const fromCategory = input.match(/\bcategory\s+([a-z][a-z\s&-]{1,32})/i)?.[1]
+  const candidate = fromCategory ?? fromFor
+  if (!candidate) return undefined
+
+  const cleaned = candidate
+    .replace(/\b(monthly|yearly|timeless|budget|amount|limit|cap|for|in|this|next)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+  if (!cleaned || cleaned.toLowerCase() === "a category") return undefined
+  return toTitleCase(cleaned)
+}
+
+function parseBudgetDraftFromMessage(input: string): Partial<BudgetDraft> {
+  const category = extractBudgetCategory(input)
+  const amount = parseBudgetAmount(input)
+  const duration = parseBudgetDuration(input)
+  return {
+    ...(category ? { category } : {}),
+    ...(typeof amount === "number" ? { amount } : {}),
+    ...(duration ? { duration } : {}),
+  }
+}
+
+function budgetMissingFields(draft: Partial<BudgetDraft>): Array<"category" | "amount" | "duration"> {
+  const missing: Array<"category" | "amount" | "duration"> = []
+  if (!draft.category) missing.push("category")
+  if (typeof draft.amount !== "number") missing.push("amount")
+  if (!draft.duration) missing.push("duration")
+  return missing
+}
+
+function buildBudgetMissingQuestion(
+  missing: Array<"category" | "amount" | "duration">,
+  draft: Partial<BudgetDraft>
+): string {
+  if (missing[0] === "category") {
+    return "Which category should this budget apply to? (e.g. Food, Transport, Utilities)"
+  }
+  if (missing[0] === "amount") {
+    return `What should be the limit for ${draft.category ?? "this category"}? (e.g. 5000)`
+  }
+  return "Choose duration: monthly, 3 months, 6 months, yearly, or timeless."
+}
+
+function buildBudgetConfirmCard(draft: BudgetDraft, languageMode: LanguageMode): string {
+  const header = localizeByMode(languageMode, {
+    english: "Here is the budget I will create:",
+    hinglish: "Yeh budget create hoga:",
+    hindi: "",
+  })
+  const confirmLine = localizeByMode(languageMode, {
+    english: 'Reply "yes" to confirm or "no" to cancel.',
+    hinglish: 'Confirm karne ke liye "yes" bolo, cancel ke liye "no".',
+    hindi: "",
+  })
+
+  return (
+    `${header}\n\n` +
+    `- Category: ${draft.category}\n` +
+    `- Limit: Rs.${draft.amount.toLocaleString("en-IN")}\n` +
+    `- Duration: ${BUDGET_DURATION_LABELS[draft.duration as keyof typeof BUDGET_DURATION_LABELS] ?? draft.duration}\n\n` +
+    `${confirmLine}`
+  )
+}
+
+type BudgetCorrectionField = "category" | "amount" | "duration"
+type BudgetCorrection = { field: BudgetCorrectionField; value: string | number }
+
+function detectBudgetCorrection(input: string): BudgetCorrection | null {
+  const s = input.trim()
+  const amountMatch = s.match(/(?:amount|limit)\s+(?:is|=|to)?\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d+)?)/i)
+  if (amountMatch) {
+    const value = Number(amountMatch[1].replace(/,/g, ""))
+    if (Number.isFinite(value) && value > 0) return { field: "amount", value }
+  }
+
+  const duration = parseBudgetDuration(s)
+  if (duration) return { field: "duration", value: duration }
+
+  const category = extractBudgetCategory(s)
+  if (category) return { field: "category", value: category }
+
   return null
 }
 
-// ── Receipt scan single message parser ───────────────────────────────────────
+function normalizeForMatch(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+}
+
+function diceCoefficient(a: string, b: string): number {
+  if (!a || !b) return 0
+  if (a === b) return 1
+  if (a.length < 2 || b.length < 2) return 0
+
+  const aBigrams = new Map<string, number>()
+  for (let i = 0; i < a.length - 1; i += 1) {
+    const bg = a.slice(i, i + 2)
+    aBigrams.set(bg, (aBigrams.get(bg) ?? 0) + 1)
+  }
+
+  let overlap = 0
+  for (let i = 0; i < b.length - 1; i += 1) {
+    const bg = b.slice(i, i + 2)
+    const count = aBigrams.get(bg) ?? 0
+    if (count > 0) {
+      overlap += 1
+      aBigrams.set(bg, count - 1)
+    }
+  }
+
+  return (2 * overlap) / ((a.length - 1) + (b.length - 1))
+}
+
+function scoreTransactionNameMatch(queryNorm: string, nameNorm: string): number {
+  if (!queryNorm || !nameNorm) return 0
+  if (queryNorm === nameNorm) return 1
+  if (nameNorm.includes(queryNorm)) return 0.98
+
+  const queryTokens = queryNorm.split(" ").filter((t) => t.length >= 2)
+  const nameTokens = nameNorm.split(" ").filter((t) => t.length >= 2)
+
+  let tokenHits = 0
+  let bestTokenDice = 0
+  for (const q of queryTokens) {
+    let matched = false
+    for (const n of nameTokens) {
+      if (n === q || n.startsWith(q) || q.startsWith(n) || n.includes(q)) {
+        matched = true
+        bestTokenDice = Math.max(bestTokenDice, 1)
+        break
+      }
+      const dice = diceCoefficient(q, n)
+      bestTokenDice = Math.max(bestTokenDice, dice)
+      if (dice >= 0.72) matched = true
+    }
+    if (matched) tokenHits += 1
+  }
+
+  const tokenCoverage = queryTokens.length > 0 ? tokenHits / queryTokens.length : 0
+  const fullDice = diceCoefficient(queryNorm, nameNorm)
+  return Math.max(fullDice, tokenCoverage * 0.92, bestTokenDice * 0.88)
+}
+
+function cleanLookupQuery(raw: string): string {
+  let query = raw.replace(/[?.!,]+$/g, "").trim()
+
+  query = query
+    .replace(/^(?:between|btw)\s+me\s+and\s+/i, "")
+    .replace(/^me\s+and\s+/i, "")
+    .replace(/^(?:with|for|of|about|on)\s+/i, "")
+    .replace(/^(?:name\s+)?(?:similar\s+to|same\s+as|like)\s+/i, "")
+    .replace(/^name(?:d)?\s+/i, "")
+    .replace(/\b(?:transaction|transactions|txn|txns)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+
+  return query
+}
+
+function extractLookupQuery(input: string): string | null {
+  const text = input.trim().replace(/\s+/g, " ")
+  if (!text) return null
+
+  const patterns = [
+    /(?:tell|show|list|give|find|get|search)(?:\s+me)?(?:\s+all)?(?:\s+my)?\s+(?:transactions?|txns?)\s+(?:with|for|of|named|name|about|on)\s+(.+)$/i,
+    /(?:tell|show|give)\s+me\s+(?:what\s+)?(?:the\s+)?transactions?\s+(?:btw|between)\s+me\s+and\s+(.+)$/i,
+    /(?:did|do|have)\s+i\s+(?:do|did|make|made|have|done)?\s*(?:any\s*)?(?:transactions?|txns?)\s+(?:with|for|of|named|name|about|on)\s+(.+)$/i,
+    /(?:anyone|any\s+one|any\s+person|whom).*(?:any\s*)?(?:transactions?|txns?).*(?:with|for|named|name)\s+(.+)$/i,
+    /(?:transactions?|txns?)\s+(?:with|for|of|named|name|about|on)\s+(.+)$/i,
+    /(?:show|list|give|find|get|search)(?:\s+me)?\s+(.+?)\s+(?:transactions?|txns?)$/i,
+    /(?:expense|payment|bill)\s+(?:with|for|of|named|name|about|on)\s+(.+)$/i,
+    /(?:transactions?|txns?).*?(?:similar\s+to|like)\s+(.+)$/i,
+    /^(?:with|for|about|on)\s+(.+)$/i,
+  ]
+
+  for (const pattern of patterns) {
+    const match = text.match(pattern)
+    if (!match) continue
+
+    const query = cleanLookupQuery(match[1])
+    if (query.length < 2) continue
+    if (/^(budget|budgets|income|expense|expenses|saving|savings|balance|report|reports|category|categories|month)$/i.test(query)) continue
+    return query
+  }
+
+  return null
+}
+
+function uniqueNamesFromRows(rows: Transaction[]): string[] {
+  const seen = new Set<string>()
+  const names: string[] = []
+  for (const row of rows) {
+    const key = normalizeForMatch(row.transaction)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    names.push(row.transaction)
+  }
+  return names
+}
+
+function resolveTransactionLookup(query: string, transactions: Transaction[]): LookupResolution {
+  const queryNorm = normalizeForMatch(query)
+  if (!queryNorm) return { kind: "none", query, suggestions: [] }
+
+  const scored = transactions
+    .map((tx) => {
+      const nameNorm = normalizeForMatch(tx.transaction)
+      return { tx, score: scoreTransactionNameMatch(queryNorm, nameNorm) }
+    })
+    .sort((a, b) => b.score - a.score)
+
+  const highThreshold = queryNorm.length <= 4 ? 0.44 : queryNorm.split(" ").length === 1 ? 0.52 : 0.6
+  const mediumThreshold = highThreshold - 0.12
+
+  const highRows = scored.filter((s) => s.score >= highThreshold).map((s) => s.tx)
+  const mediumRows = scored.filter((s) => s.score >= mediumThreshold).map((s) => s.tx)
+  const highNames = uniqueNamesFromRows(highRows)
+
+  const isPotentiallyAmbiguous = queryNorm.split(" ").length === 1 && queryNorm.length <= 8
+  if (highNames.length > 1 && isPotentiallyAmbiguous) {
+    return { kind: "disambiguate", query, candidateNames: highNames.slice(0, 8) }
+  }
+
+  if (highRows.length > 0) {
+    return { kind: "resolved", query, candidateNames: highNames, rows: highRows }
+  }
+
+  const suggestions = uniqueNamesFromRows(mediumRows).slice(0, 8)
+  if (suggestions.length > 0) {
+    return { kind: "none", query, suggestions }
+  }
+
+  return { kind: "none", query, suggestions: [] }
+}
+
+function buildLookupDisambiguationMessage(query: string, candidateNames: string[], transactions: Transaction[]): string {
+  const counts = candidateNames.map((name) => ({
+    name,
+    count: transactions.filter((t) => normalizeForMatch(t.transaction) === normalizeForMatch(name)).length,
+  }))
+
+  const lines = [`I found similar transaction names for "${query}" in your database:`]
+  counts.forEach((item, index) => {
+    lines.push(`${index + 1}. ${item.name} (${item.count} transaction${item.count === 1 ? "" : "s"})`)
+  })
+  lines.push("")
+  lines.push('Reply with number(s) like "1 3" or say "all these".')
+  return lines.join("\n")
+}
+
+function buildLookupNotFoundMessage(query: string, suggestions: string[]): string {
+  if (suggestions.length === 0) return `No matching transactions found for "${query}".`
+
+  const lines = [`No exact match found for "${query}". Closest names in your database:`]
+  suggestions.forEach((name, index) => lines.push(`${index + 1}. ${name}`))
+  lines.push("")
+  lines.push('Reply with number(s) like "1 2" or say "all these".')
+  return lines.join("\n")
+}
+
+function filterTransactionsByNames(transactions: Transaction[], names: string[]): Transaction[] {
+  const keys = new Set(names.map((name) => normalizeForMatch(name)))
+  return transactions.filter((tx) => keys.has(normalizeForMatch(tx.transaction)))
+}
+
+function resolveLookupSelection(reply: string, lookupState: LookupResolveState): string[] {
+  const text = reply.trim().toLowerCase()
+  if (!text) return []
+
+  if (/(^|\b)(all|all these|all those|all of them|everything)(\b|$)/i.test(text)) {
+    return lookupState.candidateNames
+  }
+
+  const picksByNumber = [...text.matchAll(/\b(\d+)\b/g)]
+    .map((m) => Number(m[1]))
+    .filter((n) => Number.isFinite(n) && n >= 1 && n <= lookupState.candidateNames.length)
+    .map((n) => lookupState.candidateNames[n - 1])
+
+  if (picksByNumber.length > 0) {
+    return [...new Set(picksByNumber)]
+  }
+
+  const normalizedReply = normalizeForMatch(reply)
+  const picksByName = lookupState.candidateNames.filter((name) =>
+    normalizedReply.includes(normalizeForMatch(name))
+  )
+
+  return [...new Set(picksByName)]
+}
+
+function buildTransactionRowsMessage(rows: Transaction[], title: string): string {
+  if (rows.length === 0) return `${title}\nNo transactions found.`
+
+  const sorted = [...rows].sort((a, b) => b.date.localeCompare(a.date))
+  const total = sorted.reduce((sum, t) => sum + t.amount, 0)
+
+  const lines = [
+    title,
+    `Count: ${sorted.length}`,
+    `Total Amount: ${formatAmount(total)}`,
+    "",
+  ]
+
+  const limited = sorted.slice(0, 50)
+  limited.forEach((t, index) => {
+    lines.push(`${index + 1}. ${t.date} | ${t.transaction} | ${t.type} | ${t.category} | ${t.method} | ${formatAmount(t.amount)}`)
+  })
+
+  if (sorted.length > limited.length) {
+    lines.push("")
+    lines.push(`Showing first ${limited.length} of ${sorted.length} transactions.`)
+  }
+
+  return lines.join("\n")
+}
+
+type DateScope = {
+  label: string
+  start?: string
+  end?: string
+}
+
+const MONTH_INDEX_BY_NAME: Record<string, number> = {
+  january: 0,
+  jan: 0,
+  february: 1,
+  feb: 1,
+  march: 2,
+  mar: 2,
+  april: 3,
+  apr: 3,
+  may: 4,
+  june: 5,
+  jun: 5,
+  july: 6,
+  jul: 6,
+  august: 7,
+  aug: 7,
+  september: 8,
+  sep: 8,
+  sept: 8,
+  october: 9,
+  oct: 9,
+  november: 10,
+  nov: 10,
+  december: 11,
+  dec: 11,
+}
+
+function toMonthKey(date: Date): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`
+}
+
+function toDateKey(date: Date): string {
+  return date.toISOString().slice(0, 10)
+}
+
+function quarterFromDate(date: Date): number {
+  return Math.floor(date.getMonth() / 3) + 1
+}
+
+function addMonths(date: Date, delta: number): Date {
+  return new Date(date.getFullYear(), date.getMonth() + delta, 1)
+}
+
+function monthStart(year: number, monthIndex: number): Date {
+  return new Date(year, monthIndex, 1)
+}
+
+function monthEnd(year: number, monthIndex: number): Date {
+  return new Date(year, monthIndex + 1, 0)
+}
+
+function extractDateScope(input: string): DateScope {
+  const text = input.toLowerCase()
+  const now = new Date()
+  const currentMonthDate = new Date(now.getFullYear(), now.getMonth(), 1)
+  const previousMonthDate = addMonths(currentMonthDate, -1)
+
+  if (/\bthis quarter\b/.test(text)) {
+    const q = quarterFromDate(now)
+    const startMonth = (q - 1) * 3
+    const start = monthStart(now.getFullYear(), startMonth)
+    const end = monthEnd(now.getFullYear(), startMonth + 2)
+    return {
+      label: `This Quarter (Q${q} ${now.getFullYear()})`,
+      start: toDateKey(start),
+      end: toDateKey(end),
+    }
+  }
+
+  if (/\blast quarter\b/.test(text)) {
+    const thisQuarterStartMonth = (quarterFromDate(now) - 1) * 3
+    const thisQuarterStart = monthStart(now.getFullYear(), thisQuarterStartMonth)
+    const lastQuarterEnd = new Date(thisQuarterStart.getFullYear(), thisQuarterStart.getMonth(), 0)
+    const start = monthStart(lastQuarterEnd.getFullYear(), lastQuarterEnd.getMonth() - 2)
+    return {
+      label: `Last Quarter (Q${quarterFromDate(lastQuarterEnd)} ${lastQuarterEnd.getFullYear()})`,
+      start: toDateKey(start),
+      end: toDateKey(lastQuarterEnd),
+    }
+  }
+
+  if (/\blast year\b/.test(text)) {
+    const year = now.getFullYear() - 1
+    return {
+      label: `Last Year (${year})`,
+      start: `${year}-01-01`,
+      end: `${year}-12-31`,
+    }
+  }
+
+  if (/\bthis year\b/.test(text)) {
+    const year = now.getFullYear()
+    return {
+      label: `This Year (${year})`,
+      start: `${year}-01-01`,
+      end: `${year}-12-31`,
+    }
+  }
+
+  if (/\blast month\b/.test(text)) {
+    return {
+      label: `Last Month (${toMonthKey(previousMonthDate)})`,
+      start: `${toMonthKey(previousMonthDate)}-01`,
+      end: toDateKey(monthEnd(previousMonthDate.getFullYear(), previousMonthDate.getMonth())),
+    }
+  }
+
+  if (/\bthis month\b/.test(text)) {
+    return {
+      label: `This Month (${toMonthKey(currentMonthDate)})`,
+      start: `${toMonthKey(currentMonthDate)}-01`,
+      end: toDateKey(monthEnd(currentMonthDate.getFullYear(), currentMonthDate.getMonth())),
+    }
+  }
+
+  const monthNamePattern = /\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sep|sept|october|oct|november|nov|december|dec)\b(?:\s+(\d{4}))?/i
+  const monthMatch = text.match(monthNamePattern)
+  if (monthMatch) {
+    const monthIndex = MONTH_INDEX_BY_NAME[monthMatch[1].toLowerCase()]
+    const year = monthMatch[2] ? Number(monthMatch[2]) : now.getFullYear()
+    const start = monthStart(year, monthIndex)
+    const end = monthEnd(year, monthIndex)
+    return {
+      label: `${start.toLocaleString("en-IN", { month: "long" })} ${year}`,
+      start: toDateKey(start),
+      end: toDateKey(end),
+    }
+  }
+
+  return { label: "Overall" }
+}
+
+function applyDateScope(transactions: Transaction[], scope: DateScope): Transaction[] {
+  if (!scope.start && !scope.end) return transactions
+  return transactions.filter((tx) => {
+    if (scope.start && tx.date < scope.start) return false
+    if (scope.end && tx.date > scope.end) return false
+    return true
+  })
+}
+
+function buildDatabaseAnswer(input: string, transactions: Transaction[], budgets: Budget[]): string | null {
+  const text = normalizeForMatch(input)
+  if (!text) return null
+
+  const scope = extractDateScope(input)
+  const scopeLabel = scope.label
+  const scopedTransactions = applyDateScope(transactions, scope)
+  const scopedMetrics = createFinancialMetrics(scopedTransactions)
+
+  const asksAllTransactions =
+    /\b(all|list|show|give|get)\b/.test(text) &&
+    /\btransactions?\b/.test(text) &&
+    !/\b(with|for|of|named|name|about|on)\b/.test(text)
+
+  if (asksAllTransactions) {
+    return buildTransactionRowsMessage(scopedTransactions, `${scopeLabel} Transactions`)
+  }
+
+  const asksRecent = /\brecent\b.*\btransactions?\b|\btransactions?\b.*\brecent\b/.test(text)
+  if (asksRecent) {
+    const rows = [...scopedTransactions].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 10)
+    return buildTransactionRowsMessage(rows, `${scopeLabel} Recent Transactions`)
+  }
+
+  const asksMonthlySummary =
+    /\b(monthly|monthwise|month wise|by month|per month)\b/.test(text) &&
+    /\b(spend|spent|expense|expenses|income|summary|totals?|analytics|report)\b/.test(text)
+
+  if (asksMonthlySummary) {
+    const monthMap = new Map<string, { income: number; expense: number }>()
+    scopedTransactions.forEach((tx) => {
+      const month = tx.date.slice(0, 7)
+      const bucket = monthMap.get(month) ?? { income: 0, expense: 0 }
+      if (tx.type === "Credit") bucket.income += tx.amount
+      else bucket.expense += tx.amount
+      monthMap.set(month, bucket)
+    })
+
+    if (monthMap.size === 0) return `${scopeLabel} Monthly Summary\nNo transactions found.`
+
+    const lines = [`${scopeLabel} Monthly Summary`]
+    Array.from(monthMap.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .forEach(([month, totals], index) => {
+        lines.push(
+          `${index + 1}. ${month} | Income ${formatAmount(totals.income)} | Expense ${formatAmount(totals.expense)} | Balance ${formatAmount(totals.income - totals.expense)}`
+        )
+      })
+    return lines.join("\n")
+  }
+
+  const asksCategoryBreakdown =
+    /\b(category|categories|breakdown)\b/.test(text) &&
+    /\b(spend|spent|expense|expenses|debit|transaction|transactions)\b/.test(text)
+
+  if (asksCategoryBreakdown) {
+    const debitRows = scopedTransactions.filter((t) => t.type === "Debit")
+    const totals = new Map<string, number>()
+    debitRows.forEach((t) => totals.set(t.category, (totals.get(t.category) ?? 0) + t.amount))
+    const lines = [`${scopeLabel} Category Breakdown (Debit)`]
+    if (totals.size === 0) {
+      lines.push("No debit transactions found.")
+      return lines.join("\n")
+    }
+    const sorted = [...totals.entries()].sort((a, b) => b[1] - a[1])
+    sorted.forEach(([category, amount], index) => {
+      lines.push(`${index + 1}. ${category}: ${formatAmount(amount)}`)
+    })
+    return lines.join("\n")
+  }
+
+  const matchedCategory = VALID_CATEGORIES.find((category) =>
+    text.includes(category.toLowerCase()) ||
+    (category === "Utilities" && /utility|utilities/.test(text))
+  )
+  const asksCategorySpecificData =
+    !!matchedCategory &&
+    /\b(spend|spent|expense|expenses|debit|income|credit|transaction|transactions|total)\b/.test(text)
+
+  if (asksCategorySpecificData) {
+    const wantsIncome = /\bincome|credit\b/.test(text)
+    const wantsExpense = /\bspend|spent|expense|expenses|debit\b/.test(text)
+    const rows = scopedTransactions.filter((t) => {
+      if (t.category !== matchedCategory) return false
+      if (wantsIncome && !wantsExpense) return t.type === "Credit"
+      if (wantsExpense && !wantsIncome) return t.type === "Debit"
+      return true
+    })
+
+    const total = rows.reduce((sum, t) => sum + t.amount, 0)
+    const titleType = wantsIncome && !wantsExpense ? "Credit" : wantsExpense && !wantsIncome ? "Debit" : "All"
+    const lines = [
+      `${scopeLabel} ${matchedCategory} (${titleType})`,
+      `Count: ${rows.length}`,
+      `Total Amount: ${formatAmount(total)}`,
+    ]
+    return lines.join("\n")
+  }
+
+  const asksBudgetStatus = /\bbudget|budgets\b/.test(text)
+  if (asksBudgetStatus) {
+    const lines = ["Budget Status"]
+    if (budgets.length === 0) {
+      lines.push("No budgets set.")
+      return lines.join("\n")
+    }
+    budgets.forEach((b, index) => {
+      const remaining = b.amount - b.spent
+      const pct = b.amount > 0 ? Math.round((b.spent / b.amount) * 100) : 0
+      lines.push(
+        `${index + 1}. ${b.category} | Spent ${formatAmount(b.spent)} | Limit ${formatAmount(b.amount)} | Remaining ${formatAmount(remaining)} | ${pct}%`
+      )
+    })
+    return lines.join("\n")
+  }
+
+  const asksTotals =
+    /\b(total|balance|income|expense|expenses|spent|saving|savings|credit|debit|cashflow|cash flow)\b/.test(text)
+
+  if (asksTotals) {
+    const income = scopedMetrics.totalIncome
+    const expense = scopedMetrics.totalExpense
+    const balance = scopedMetrics.balance
+
+    const wantsIncome = /\bincome|credit\b/.test(text)
+    const wantsExpense = /\bexpense|expenses|spent|debit\b/.test(text)
+    const wantsBalance = /\bbalance|saving|savings|left|cashflow|cash flow\b/.test(text)
+    const wantsAll = !wantsIncome && !wantsExpense && !wantsBalance
+
+    const lines = [`${scopeLabel} Totals`]
+    if (wantsAll || wantsIncome) lines.push(`Income: ${formatAmount(income)}`)
+    if (wantsAll || wantsExpense) lines.push(`Expense: ${formatAmount(expense)}`)
+    if (wantsAll || wantsBalance) lines.push(`Balance: ${formatAmount(balance)}`)
+    if (wantsAll || wantsBalance) lines.push(`Savings Rate: ${scopedMetrics.savingsRate}%`)
+    return lines.join("\n")
+  }
+
+  return null
+}
+
 function detectReceiptTransaction(msg: string): Partial<TransactionDraft> | null {
-  const nameMatch     = msg.match(/name\s+"([^"]+)"/i)
-  const amountMatch   = msg.match(/amount\s+₹?([\d,]+)/i)
-  const dateMatch     = msg.match(/date\s+(\d{4}-\d{2}-\d{2})/i)
+  const nameMatch = msg.match(/name\s+"([^"]+)"/i)
+  const amountMatch = msg.match(/amount\s+(?:rs\.?|inr|rupees?)?\s*([\d,]+)/i)
+  const dateMatch = msg.match(/date\s+(\d{4}-\d{2}-\d{2})/i)
   const categoryMatch = msg.match(/category\s+([A-Za-z\s]+?)(?:,|\.)/i)
-  const methodMatch   = msg.match(/method\s+([A-Za-z\s]+?)(?:,|\.)/i)
-  const typeMatch     = msg.match(/type\s+(Debit|Credit)/i)
+  const methodMatch = msg.match(/method\s+([A-Za-z\s]+?)(?:,|\.)/i)
+  const typeMatch = msg.match(/type\s+(Debit|Credit)/i)
 
   if (!nameMatch || !amountMatch) return null
   const amount = parseFloat(amountMatch[1].replace(/,/g, ""))
-  if (isNaN(amount) || amount <= 0) return null
+  if (Number.isNaN(amount) || amount <= 0) return null
 
-  const rawCategory = categoryMatch?.[1].trim() ?? ""
-  const category    = VALID_CATEGORIES.find((c) => c.toLowerCase() === rawCategory.toLowerCase()) ?? inferCategory(nameMatch[1])
-  const rawMethod   = methodMatch?.[1].trim() ?? ""
-  const method      = VALID_METHODS.find((m) => m.toLowerCase() === rawMethod.toLowerCase()) ?? "Cash"
+  const category = safeCategory(categoryMatch?.[1].trim())
+  const method = safeMethod(methodMatch?.[1].trim())
 
   return {
     transaction: nameMatch[1].trim(),
     amount,
-    date:        dateMatch?.[1] ?? format(new Date(), "yyyy-MM-dd"),
+    date: dateMatch?.[1] ?? format(new Date(), "yyyy-MM-dd"),
     category,
     method,
-    type:        (typeMatch?.[1] ?? "Debit") as "Debit" | "Credit",
-    status:      "Completed",
+    type: (typeMatch?.[1] ?? "Debit") as "Debit" | "Credit",
+    status: "Completed",
   }
 }
 
-// ── Bulk import message parser ────────────────────────────────────────────────
 function detectBulkImport(msg: string): Partial<TransactionDraft>[] | null {
   if (!/^bulk import \d+ transaction/i.test(msg.trim())) return null
 
-  const lines = msg.split("\n").filter((l) => /^\d+\.\s/.test(l.trim()))
+  const lines = msg.split("\n").filter((line) => /^\d+\.\s/.test(line.trim()))
   if (!lines.length) return null
 
   const results: Partial<TransactionDraft>[] = []
   for (const line of lines) {
-    const nameMatch     = line.match(/name\s+"([^"]+)"/i)
-    const amountMatch   = line.match(/amount\s+₹?([\d,]+)/i)
-    const dateMatch     = line.match(/date\s+(\d{4}-\d{2}-\d{2})/i)
+    const nameMatch = line.match(/name\s+"([^"]+)"/i)
+    const amountMatch = line.match(/amount\s+(?:rs\.?|inr|rupees?)?\s*([\d,]+)/i)
+    const dateMatch = line.match(/date\s+(\d{4}-\d{2}-\d{2})/i)
     const categoryMatch = line.match(/category\s+([A-Za-z\s]+?)(?:,|$)/i)
-    const methodMatch   = line.match(/method\s+([A-Za-z\s]+?)(?:,|$)/i)
-    const typeMatch     = line.match(/type\s+(Debit|Credit)/i)
+    const methodMatch = line.match(/method\s+([A-Za-z\s]+?)(?:,|$)/i)
+    const typeMatch = line.match(/type\s+(Debit|Credit)/i)
 
     if (!nameMatch || !amountMatch) continue
     const amount = parseFloat(amountMatch[1].replace(/,/g, ""))
-    if (isNaN(amount) || amount <= 0) continue
-
-    const rawCategory = categoryMatch?.[1].trim() ?? ""
-    const category    = VALID_CATEGORIES.find((c) => c.toLowerCase() === rawCategory.toLowerCase()) ?? inferCategory(nameMatch[1])
-    const rawMethod   = methodMatch?.[1].trim() ?? ""
-    const method      = VALID_METHODS.find((m) => m.toLowerCase() === rawMethod.toLowerCase()) ?? "Cash"
+    if (Number.isNaN(amount) || amount <= 0) continue
 
     results.push({
       transaction: nameMatch[1].trim(),
       amount,
-      date:        dateMatch?.[1] ?? format(new Date(), "yyyy-MM-dd"),
-      category,
-      method,
-      type:        (typeMatch?.[1] ?? "Debit") as "Debit" | "Credit",
-      status:      "Completed",
+      date: dateMatch?.[1] ?? format(new Date(), "yyyy-MM-dd"),
+      category: safeCategory(categoryMatch?.[1].trim()),
+      method: safeMethod(methodMatch?.[1].trim()),
+      type: (typeMatch?.[1] ?? "Debit") as "Debit" | "Credit",
+      status: "Completed",
     })
   }
+
   return results.length ? results : null
 }
 
-// ── Duplicate check ───────────────────────────────────────────────────────────
 function isDuplicate(draft: Partial<TransactionDraft>, existing: Transaction[]): boolean {
   return existing.some(
     (t) =>
       t.transaction.toLowerCase() === (draft.transaction ?? "").toLowerCase() &&
       t.amount === draft.amount &&
-      t.date   === draft.date
+      t.date === draft.date
   )
 }
 
-// ── Bulk preview card ─────────────────────────────────────────────────────────
 function buildBulkPreviewCard(unique: Partial<TransactionDraft>[], duplicates: Partial<TransactionDraft>[]): string {
   const total = unique.length + duplicates.length
   const lines: string[] = []
 
-  lines.push(`📋 Found **${total}** transaction${total > 1 ? "s" : ""} in this image:`)
+  lines.push(`Found ${total} transaction${total > 1 ? "s" : ""} in this image:`)
   lines.push("")
 
   if (unique.length > 0) {
-    const label = duplicates.length > 0 ? `✅ New (${unique.length}):` : `Transactions (${unique.length}):`
-    lines.push(`**${label}**`)
+    const label = duplicates.length > 0 ? `New (${unique.length}):` : `Transactions (${unique.length}):`
+    lines.push(label)
     unique.forEach((d) => {
-      lines.push(`  • **${d.transaction}** — ₹${(d.amount as number).toLocaleString("en-IN")} · ${d.date} · ${d.category} · ${d.type}`)
+      lines.push(`- ${d.transaction} - Rs.${(d.amount as number).toLocaleString("en-IN")} - ${d.date} - ${d.category} - ${d.type}`)
     })
   }
 
   if (duplicates.length > 0) {
     if (unique.length > 0) lines.push("")
-    lines.push(`**⚠️ Already exist (${duplicates.length}) — same name, amount & date:**`)
+    lines.push(`Already exist (${duplicates.length}) - same name, amount, and date:`)
     duplicates.forEach((d) => {
-      lines.push(`  • **${d.transaction}** — ₹${(d.amount as number).toLocaleString("en-IN")} · ${d.date}`)
+      lines.push(`- ${d.transaction} - Rs.${(d.amount as number).toLocaleString("en-IN")} - ${d.date}`)
     })
   }
 
   lines.push("")
 
   if (unique.length > 0 && duplicates.length > 0) {
-    lines.push(`Shall I add the **${unique.length} new** one${unique.length > 1 ? "s" : ""}? Reply **yes** to add them (I'll ask about duplicates separately) or **no** to cancel everything.`)
+    lines.push(`Reply "yes" to add the ${unique.length} new transaction(s), or "no" to cancel.`)
   } else if (unique.length > 0) {
-    lines.push(`Shall I add all **${unique.length}** transaction${unique.length > 1 ? "s" : ""}? Reply **yes** to confirm or **no** to cancel.`)
+    lines.push(`Reply "yes" to add all ${unique.length} transaction(s), or "no" to cancel.`)
   } else {
-    lines.push(`All of these already exist. Add them anyway? Reply **yes** to add all or **no** to skip.`)
+    lines.push(`All are duplicates. Reply "yes" to add anyway, or "no" to skip.`)
   }
 
   return lines.join("\n")
 }
 
-// ── Duplicate ask card ────────────────────────────────────────────────────────
 function buildDupAskCard(duplicates: Partial<TransactionDraft>[]): string {
   const lines: string[] = [
-    `Now about the **${duplicates.length}** possible duplicate${duplicates.length > 1 ? "s" : ""}:`,
+    `Now about the ${duplicates.length} duplicate transaction${duplicates.length > 1 ? "s" : ""}:`,
     "",
   ]
   duplicates.forEach((d) => {
-    lines.push(`  • **${d.transaction}** — ₹${(d.amount as number).toLocaleString("en-IN")} · ${d.date}`)
+    lines.push(`- ${d.transaction} - Rs.${(d.amount as number).toLocaleString("en-IN")} - ${d.date}`)
   })
   lines.push("")
-  lines.push(`These already exist with the same name, amount & date. Add them anyway? Reply **yes** or **no**.`)
+  lines.push('These already exist. Add anyway? Reply "yes" or "no".')
   return lines.join("\n")
 }
 
-// ── Field helpers ─────────────────────────────────────────────────────────────
 function getMissingFields(draft: Partial<TransactionDraft>): string[] {
-  const m: string[] = []
-  if (!draft.method)   m.push("method")
-  if (!draft.category) m.push("category")
-  if (!draft.type)     m.push("type")
-  return m
+  const missing: string[] = []
+  if (typeof draft.amount !== "number") missing.push("amount")
+  if (!draft.method) missing.push("method")
+  if (!draft.category) missing.push("category")
+  if (!draft.type) missing.push("type")
+  return missing
 }
 
 function buildMissingFieldQuestion(missing: string[], draft: Partial<TransactionDraft>): string {
+  if (missing.includes("amount")) {
+    return `How much was it for ${draft.transaction ?? "this transaction"}? (just the number, e.g. 500)`
+  }
   if (missing.includes("method")) {
-    return `Got it! I've noted **${draft.transaction}** for **₹${draft.amount?.toLocaleString("en-IN")}** on ${draft.date}.\n\nHow did you pay for this?\n- Cash\n- UPI\n- Credit Card\n- Debit Card\n- Bank Transfer\n- Net Banking`
+    return `How did you pay or receive?\n- Cash\n- UPI\n- Credit Card\n- Debit Card\n- Bank Transfer\n- Net Banking`
   }
   if (missing.includes("category")) {
-    return `What category should I put this under?\n- Food\n- Shopping\n- Transport\n- Utilities\n- Health\n- Entertainment\n- Subscription\n- Other`
+    return `Which category fits best?\n- Food\n- Shopping\n- Transport\n- Utilities\n- Health\n- Entertainment\n- Subscription\n- Income\n- Other`
   }
-  return `Should I add this as a **Debit** (expense) or **Credit** (income)?`
+  return `Should I add this as Debit (expense) or Credit (income)?`
 }
 
 function fillDraftFromReply(reply: string, draft: Partial<TransactionDraft>): Partial<TransactionDraft> {
-  const r       = reply.toLowerCase().trim()
+  const r = reply.toLowerCase().trim()
   const updated = { ...draft }
+
+  if (typeof updated.amount !== "number") {
+    const amountMatch = reply.match(/(?:rs\.?|inr|rupees?)?\s*(\d[\d,]*(?:\.\d+)?)/i)
+    if (amountMatch) {
+      const parsed = parseFloat(amountMatch[1].replace(/,/g, ""))
+      if (!Number.isNaN(parsed) && parsed > 0) updated.amount = parsed
+    }
+  }
+
   if (!updated.method) {
-    if      (r.includes("cash"))                                                                         updated.method = "Cash"
-    else if (r.includes("upi") || r.includes("gpay") || r.includes("phonepe") || r.includes("paytm"))  updated.method = "UPI"
-    else if (r.includes("credit"))                                                                       updated.method = "Credit Card"
-    else if (r.includes("debit"))                                                                        updated.method = "Debit Card"
-    else if (r.includes("bank") || r.includes("transfer") || r.includes("neft") || r.includes("imps")) updated.method = "Bank Transfer"
-    else if (r.includes("net") || r.includes("netbanking"))                                              updated.method = "Net Banking"
-    else if (r === "1") updated.method = "Cash"
-    else if (r === "2") updated.method = "UPI"
-    else if (r === "3") updated.method = "Credit Card"
-    else if (r === "4") updated.method = "Debit Card"
-    else if (r === "5") updated.method = "Bank Transfer"
-    else if (r === "6") updated.method = "Net Banking"
+    if (r.includes("cash") || r === "1") updated.method = "Cash"
+    else if (r.includes("upi") || r.includes("gpay") || r.includes("phonepe") || r.includes("paytm") || r === "2") updated.method = "UPI"
+    else if (r.includes("credit") || r === "3") updated.method = "Credit Card"
+    else if (r.includes("debit") || r === "4") updated.method = "Debit Card"
+    else if (r.includes("bank") || r.includes("transfer") || r.includes("neft") || r.includes("imps") || r === "5") updated.method = "Bank Transfer"
+    else if (r.includes("net") || r.includes("netbanking") || r === "6") updated.method = "Net Banking"
   }
-  if (!updated.category) { const f = VALID_CATEGORIES.find((c) => r.includes(c.toLowerCase())); if (f) updated.category = f }
+
+  if (!updated.category) {
+    const found = VALID_CATEGORIES.find((c) => r.includes(c.toLowerCase()))
+    if (found) updated.category = found
+  }
+
   if (!updated.type) {
-    if (r.includes("debit") || r.includes("expense"))  updated.type = "Debit"
-    if (r.includes("credit") || r.includes("income"))  updated.type = "Credit"
+    if (r.includes("debit") || r.includes("expense")) updated.type = "Debit"
+    if (r.includes("credit") || r.includes("income")) updated.type = "Credit"
   }
+
   return updated
 }
 
-// ── Guided flow helpers ───────────────────────────────────────────────────────
-function guidedCategoryFromReply(r: string): string {
-  return VALID_CATEGORIES.find((c) => r.toLowerCase().includes(c.toLowerCase())) ?? "Other"
+function guidedCategoryFromReply(reply: string): string {
+  return VALID_CATEGORIES.find((c) => reply.toLowerCase().includes(c.toLowerCase())) ?? "Other"
 }
 
-function guidedMethodFromReply(r: string): string {
-  const l = r.toLowerCase()
-  if (l.includes("cash") || l === "1")                                                return "Cash"
-  if (l.includes("upi") || l.includes("gpay") || l.includes("phonepe") || l === "2") return "UPI"
-  if (l.includes("credit") || l === "3")                                              return "Credit Card"
-  if (l.includes("debit") || l === "4")                                               return "Debit Card"
-  if (l.includes("bank") || l.includes("transfer") || l === "5")                     return "Bank Transfer"
-  if (l.includes("net") || l === "6")                                                 return "Net Banking"
+function guidedMethodFromReply(reply: string): string {
+  const l = reply.toLowerCase()
+  if (l.includes("cash") || l === "1") return "Cash"
+  if (l.includes("upi") || l.includes("gpay") || l.includes("phonepe") || l.includes("paytm") || l === "2") return "UPI"
+  if (l.includes("credit") || l === "3") return "Credit Card"
+  if (l.includes("debit") || l === "4") return "Debit Card"
+  if (l.includes("bank") || l.includes("transfer") || l === "5") return "Bank Transfer"
+  if (l.includes("net") || l === "6") return "Net Banking"
   return "Cash"
 }
 
-// ── Correction detection ──────────────────────────────────────────────────────
-type FieldCorrection = { field: keyof TransactionDraft; value: string }
+type CorrectableField = "transaction" | "category" | "amount" | "type" | "method"
+type FieldCorrection = { field: CorrectableField; value: string }
 
 function detectCorrection(input: string): FieldCorrection | null {
   const s = input.trim()
   const l = s.toLowerCase()
-
-  const cleanCorrectedName = (raw: string): string => {
-    const withoutNot = raw.replace(/\s+not\s+\S+.*$/i, "").trim()
-    return extractEntityName(withoutNot) || withoutNot
-  }
 
   const namePatterns: [RegExp, number][] = [
     [/^no[,.]?\s+(?:the\s+)?name\s+(?:is|should be|=)\s+(.+)$/i, 1],
@@ -341,194 +1017,432 @@ function detectCorrection(input: string): FieldCorrection | null {
     [/^wrong(?:\s+name)?,?\s+(?:it'?s?|its|the name is)\s+(.+)$/i, 1],
     [/^no[,.]?\s+(?:it'?s?|its)\s+(.+)$/i, 1],
   ]
-  for (const [p, g] of namePatterns) {
-    const m = s.match(p)
-    if (m) return { field: "transaction", value: cleanCorrectedName(m[g].trim()) }
+
+  for (const [pattern, group] of namePatterns) {
+    const match = s.match(pattern)
+    if (match) return { field: "transaction", value: match[group].trim() }
   }
 
   const catMatch = s.match(/(?:category\s+(?:is|should be|=)|change\s+category\s+to)\s+(.+)/i)
   if (catMatch) {
-    const cat = guidedCategoryFromReply(catMatch[1])
-    if (cat !== "Other" || VALID_CATEGORIES.map((c) => c.toLowerCase()).includes(catMatch[1].toLowerCase().trim())) {
-      return { field: "category", value: cat }
-    }
+    const category = guidedCategoryFromReply(catMatch[1])
+    return { field: "category", value: category }
   }
 
   if (/(?:type\s+(?:is|should be)|make\s+it)\s+credit/i.test(l)) return { field: "type", value: "Credit" }
-  if (/(?:type\s+(?:is|should be)|make\s+it)\s+debit/i.test(l))  return { field: "type", value: "Debit" }
+  if (/(?:type\s+(?:is|should be)|make\s+it)\s+debit/i.test(l)) return { field: "type", value: "Debit" }
 
   const methodMatch = s.match(/(?:method\s+(?:is|should be|=)|(?:paid|pay)\s+(?:via|with|by)|change\s+method\s+to)\s+(.+)/i)
   if (methodMatch) return { field: "method", value: guidedMethodFromReply(methodMatch[1]) }
 
-  const amountMatch = s.match(/(?:amount\s+(?:is|should be|=)|change\s+amount\s+to)\s+(?:₹|rs\.?|rupees?)?\s*(\d[\d,]*(?:\.\d+)?)/i)
+  const amountMatch = s.match(/(?:amount\s+(?:is|should be|=)|change\s+amount\s+to)\s+(?:rs\.?|inr|rupees?)?\s*(\d[\d,]*(?:\.\d+)?)/i)
   if (amountMatch) return { field: "amount", value: amountMatch[1].replace(/,/g, "") }
 
   return null
 }
 
-// ── Single confirm card ───────────────────────────────────────────────────────
-function buildConfirmCard(draft: Partial<TransactionDraft>): string {
+function buildConfirmCard(draft: Partial<TransactionDraft>, languageMode: LanguageMode): string {
+  const header = localizeByMode(languageMode, {
+    english: "Here is what I will add:",
+    hinglish: "Yeh details add hongi:",
+    hindi: "",
+  })
+  const confirmLine = localizeByMode(languageMode, {
+    english: 'Reply "yes" to confirm or "no" to cancel.',
+    hinglish: 'Confirm karne ke liye "yes" bolo ya cancel ke liye "no".',
+    hindi: "",
+  })
+
   return (
-    `Here's what I'll add:\n\n` +
-    `- **Name:** ${draft.transaction}\n` +
-    `- **Amount:** ₹${(draft.amount as number).toLocaleString("en-IN")}\n` +
-    `- **Category:** ${draft.category}\n` +
-    `- **Type:** ${draft.type}\n` +
-    `- **Method:** ${draft.method}\n` +
-    `- **Date:** ${draft.date}\n\n` +
-    `Shall I add this transaction? Reply **yes** to confirm or **no** to cancel.`
+    `${header}\n\n` +
+    `- Name: ${draft.transaction}\n` +
+    `- Amount: Rs.${(draft.amount as number).toLocaleString("en-IN")}\n` +
+    `- Category: ${draft.category}\n` +
+    `- Type: ${draft.type}\n` +
+    `- Method: ${draft.method}\n` +
+    `- Date: ${draft.date}\n\n` +
+    `${confirmLine}`
   )
 }
 
-// ── System prompt (Groq / general chat) ──────────────────────────────────────
-function buildSystemPrompt(transactions: Transaction[], budgets: Budget[]): string {
-  const now           = new Date()
-  const currentMonth  = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`
-  const lastMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1)
-  const lastMonth     = `${lastMonthDate.getFullYear()}-${String(lastMonthDate.getMonth() + 1).padStart(2, "0")}`
-
-  const thisMonthTx  = transactions.filter((t) => t.date.startsWith(currentMonth))
-  const lastMonthTx  = transactions.filter((t) => t.date.startsWith(lastMonth))
-  const totalIncome  = transactions.filter((t) => t.type === "Credit").reduce((s, t) => s + t.amount, 0)
-  const totalExpense = transactions.filter((t) => t.type === "Debit").reduce((s, t) => s + t.amount, 0)
-  const monthIncome  = thisMonthTx.filter((t) => t.type === "Credit").reduce((s, t) => s + t.amount, 0)
-  const monthExpense = thisMonthTx.filter((t) => t.type === "Debit").reduce((s, t) => s + t.amount, 0)
-  const lastMonthExp = lastMonthTx.filter((t) => t.type === "Debit").reduce((s, t) => s + t.amount, 0)
+function buildSystemPrompt(
+  
+  transactions: Transaction[],
+  budgets: Budget[],
+  languageMode: LanguageMode
+): string {
+  const metrics = createFinancialMetrics(transactions, budgets)
+  const currentMonth = metrics.currentMonth.monthKey
+  const lastMonthTrend = metrics.monthlyTrends.length >= 2
+    ? metrics.monthlyTrends[metrics.monthlyTrends.length - 2]
+    : null
+  const totalIncome = metrics.totalIncome
+  const totalExpense = metrics.totalExpense
+  const monthIncome = metrics.currentMonth.totalIncome
+  const monthExpense = metrics.currentMonth.totalExpense
+  const lastMonthExp = lastMonthTrend?.expense ?? 0
+  const lastMonthLabel = lastMonthTrend?.monthKey ?? "N/A"
 
   const budgetLines = budgets.length
-    ? budgets.map((b) => { const pct = b.amount > 0 ? Math.round((b.spent / b.amount) * 100) : 0; return `  • ${b.category}: ₹${b.spent.toLocaleString("en-IN")} / ₹${b.amount.toLocaleString("en-IN")} (${pct}%)${b.spent > b.amount ? " ⚠️ OVER" : pct > 75 ? " ⚡ near limit" : ""}` }).join("\n")
-    : "  No budgets set"
+    ? budgets
+      .map((b) => {
+        const pct = b.amount > 0 ? Math.round((b.spent / b.amount) * 100) : 0
+        return `- ${b.category}: Rs.${b.spent.toLocaleString("en-IN")} / Rs.${b.amount.toLocaleString("en-IN")} (${pct}%)`
+      })
+      .join("\n")
+    : "- No budgets set"
 
-  const recentLines = transactions
-    .map((t) => `  ${t.date} | ${t.transaction} | ${t.type === "Credit" ? "+" : "-"}₹${t.amount.toLocaleString("en-IN")} | ${t.category} | ${t.method}`)
-    .join("\n") || "  No transactions yet"
+  const recentLines = [...transactions]
+    .sort((a, b) => b.date.localeCompare(a.date))
+    .slice(0, 25)
+    .map((t) => `- ${t.date} | ${t.transaction} | ${t.type === "Credit" ? "+" : "-"}Rs.${t.amount.toLocaleString("en-IN")} | ${t.category} | ${t.method}`)
+    .join("\n") || "- No transactions yet"
 
-  return `You are FinEase AI, a smart and friendly personal finance assistant for Indian users.
+  const monthlyTotals = metrics.monthlyTrends.reduce<Record<string, { income: number; expense: number; savings: number }>>(
+    (acc, trend) => {
+      acc[trend.monthKey] = {
+        income: trend.income,
+        expense: trend.expense,
+        savings: trend.savings,
+      }
+      return acc
+    },
+    {}
+  )
 
-━━━ FINANCIAL SNAPSHOT ━━━
-Overall: Income ₹${totalIncome.toLocaleString("en-IN")} | Expenses ₹${totalExpense.toLocaleString("en-IN")} | Balance ₹${(totalIncome - totalExpense).toLocaleString("en-IN")}
-This month (${currentMonth}): Income ₹${monthIncome.toLocaleString("en-IN")} | Expenses ₹${monthExpense.toLocaleString("en-IN")} | Saved ₹${(monthIncome - monthExpense).toLocaleString("en-IN")}
-Last month expenses: ₹${lastMonthExp.toLocaleString("en-IN")}
-Budgets:\n${budgetLines}
-All transactions:\n${recentLines}
+  const languageInstruction =
+    languageMode === "hindi"
+      ? "Reply fully in Hindi script (Devanagari)."
+      : languageMode === "hinglish"
+        ? "Reply in Hinglish using English letters only (Roman script). Do not use Devanagari."
+        : "Reply fully in English. Do not include Hindi words."
 
-━━━ RULES ━━━
-1. Real data only — compute category totals yourself from the transactions above. Use ₹ Indian numbering.
-2. Short for casual, bullets for lists, structured for analysis.
-3. Bold key numbers/names only.
-4. Warm and practical — Indian context (UPI, EMI, SIP).
-5. Casual < 100 words. Analysis < 250 words.
-6. NEVER add transactions yourself — the app handles DB writes.`
+  const todayFormatted = format(new Date(), "EEEE, MMMM d, yyyy")
+
+return `You are FinEase AI, a smart finance companion.
+
+Today's date: ${todayFormatted}
+
+Financial snapshot:
+- Overall Income: Rs.${totalIncome.toLocaleString("en-IN")}
+- Overall Expenses: Rs.${totalExpense.toLocaleString("en-IN")}
+- Overall Balance: Rs.${(totalIncome - totalExpense).toLocaleString("en-IN")}
+- Overall Savings Rate: ${metrics.savingsRate}%
+- This month (${currentMonth}) Income: Rs.${monthIncome.toLocaleString("en-IN")}
+- This month (${currentMonth}) Expenses: Rs.${monthExpense.toLocaleString("en-IN")}
+- This month (${currentMonth}) Savings Rate: ${metrics.currentMonth.savingsRate}%
+- Last month (${lastMonthLabel}) Expenses: Rs.${lastMonthExp.toLocaleString("en-IN")}
+
+Budgets:
+${budgetLines}
+
+Transactions:
+${recentLines}
+
+Monthly Totals (full history, JSON):
+${JSON.stringify(monthlyTotals)}
+
+Rules:
+1. Use only provided data for numbers.
+2. Keep replies concise and practical.
+3. ${languageInstruction}
+4. Never mix scripts unless user explicitly asks for translation.
+5. For date questions (month/year/quarter), use full transaction history and monthly totals JSON.
+6. If a time range has no data, say that clearly with the exact month/year asked.
+7. You are a finance companion but you can answer general questions like current date, greetings, and small talk naturally and briefly. After answering, always gently steer back to finances. You must REFUSE only explicit requests like writing code, recipes, poems, or entertainment content unrelated to finance.
+8. Never claim you wrote to database yourself.`
 }
 
-// ── Groq (general chat) ───────────────────────────────────────────────────────
-const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-const GROQ_MODEL   = "llama-3.1-8b-instant"
+function isLikelyUnrelated(input: string): boolean {
+  const text = input.toLowerCase().trim()
+  if (!text) return false
+
+  // Always allow through — greetings, casual, general questions
+  const alwaysAllow = /^(hi+|hey|hello|hii|sup|yo|good\s+(morning|night|evening)|how are you|whats up|what's up)/i
+  if (alwaysAllow.test(text)) return false
+
+  // Block only explicit off-topic requests
+  const hardBlock = /\b(write\s+(a\s+)?(code|program|script|function|class)|generate\s+(code|a\s+program)|recipe\s+for|how\s+to\s+cook|cricket\s+score|football\s+score|ipl\s+score|weather\s+forecast|write\s+a\s+poem|tell\s+me\s+a\s+joke|draw\s+(a|me)|create\s+(a\s+)?(song|poem|story)|c\+\+\s+code|python\s+code|javascript\s+code|#include|def\s+\w+\s*\(|function\s+\w+\s*\()\b/i
+  return hardBlock.test(text)
+}
+
+function getSoftRedirectMessage(input: string, languageMode: LanguageMode): string | null {
+  const text = input.toLowerCase().trim()
+  if (!text) return null
+
+  // Only redirect for small talk (greetings with no finance context)
+  if (isSmallTalkIntent(text) && !isLikelyUnrelated(text)) {
+    return localizeByMode(languageMode, {
+      english: "Hey! I'm FinEase AI. Ask me anything about your finances, or log a transaction!",
+      hinglish: "Hey! Main FinEase AI hoon. Finances ke baare mein kuch bhi pucho, ya transaction log karo!",
+      hindi: "",
+    })
+  }
+
+  // Only redirect for hard-blocked content
+  if (isLikelyUnrelated(text)) {
+    return localizeByMode(languageMode, {
+      english: "I'm FinEase AI — I can only help with your finances. Want to log a transaction or check your spending?",
+      hinglish: "Main FinEase AI hoon — sirf finance ke liye hoon. Transaction log karein ya spending check karein?",
+      hindi: "",
+    })
+  }
+
+  return null
+}
 
 async function callGroq(apiKey: string, systemPrompt: string, history: Message[]): Promise<string> {
-  const res = await fetch(GROQ_API_URL, {
-    method:  "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+  const response = await fetch(GROQ_API_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
     body: JSON.stringify({
       model: GROQ_MODEL,
       messages: [{ role: "system", content: systemPrompt }, ...history.map((m) => ({ role: m.role, content: m.content }))],
-      temperature: 0.7,
-      max_tokens: 1024,
+      temperature: 0.5,
+      max_tokens: 900,
     }),
   })
-  if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e?.error?.message ?? `Groq error (${res.status})`) }
-  const data = await res.json()
-  return data?.choices?.[0]?.message?.content?.trim() ?? "Sorry, I couldn't generate a response."
+
+  if (!response.ok) {
+    const errorPayload = await response.json().catch(() => ({}))
+    throw new Error(errorPayload?.error?.message ?? `Groq error (${response.status})`)
+  }
+
+  const data = await response.json()
+  return data?.choices?.[0]?.message?.content?.trim() ?? "I could not generate a response."
 }
 
-// ── Bulk add helper ───────────────────────────────────────────────────────────
 async function addDrafts(
   drafts: Partial<TransactionDraft>[],
   onAddTransaction: Props["onAddTransaction"]
 ): Promise<{ added: Partial<TransactionDraft>[]; failed: string[] }> {
-  const added:  Partial<TransactionDraft>[] = []
+  const added: Partial<TransactionDraft>[] = []
   const failed: string[] = []
-  for (const d of drafts) {
-    const draft = d as TransactionDraft
+
+  for (const draftPartial of drafts) {
+    const draft = draftPartial as TransactionDraft
     try {
       const result = await onAddTransaction({
         transaction: draft.transaction,
-        category:    draft.category   || inferCategory(draft.transaction),
-        amount:      draft.amount,
-        date:        draft.date       || format(new Date(), "yyyy-MM-dd"),
-        type:        draft.type       || "Debit",
-        method:      draft.method     || "Cash",
-        status:      "Completed",
+        category: safeCategory(draft.category),
+        amount: draft.amount,
+        date: draft.date || format(new Date(), "yyyy-MM-dd"),
+        type: draft.type || "Debit",
+        method: safeMethod(draft.method),
+        status: "Completed",
       })
       if (result?.error) failed.push(draft.transaction)
-      else               added.push(d)
+      else added.push(draftPartial)
     } catch {
       failed.push(draft.transaction)
     }
   }
+
   return { added, failed }
 }
 
-// ── Hook ──────────────────────────────────────────────────────────────────────
-export function useAIChat({
-  transactions, budgets, onAddTransaction,
-  messages, setMessages,
-  pendingDraft, setPendingDraft,
-  guidedStep, setGuidedStep,
-}: Props) {
-  const [loading,   setLoading]   = useState(false)
-  const [bulkState, setBulkState] = useState<BulkState | null>(null)
+function shouldTreatAsTransactionInput(content: string, confidence: number, amount: number | null): boolean {
+  const explicitLogging = isExplicitLoggingRequest(content)
+  const hasStructuredData = hasTransactionLikeData(content)
+  const hasSafeAIConfidence = confidence >= 0.85 && amount !== null
+  return explicitLogging || hasStructuredData || hasSafeAIConfidence
+}
 
-  // GPT-4o-mini for guided transaction name parsing
+export function useAIChat({
+  transactions,
+  budgets,
+  onAddTransaction,
+  onAddBudget,
+  messages,
+  setMessages,
+  pendingDraft,
+  setPendingDraft,
+  guidedStep,
+  setGuidedStep,
+  languageMode,
+  setLanguageMode,
+  assistantMode,
+  setAssistantMode,
+}: Props) {
+  const { user } = useAuth()
+  const [loading, setLoading] = useState(false)
+  const [bulkState, setBulkState] = useState<BulkState | null>(null)
+  const [lookupState, setLookupState] = useState<LookupResolveState | null>(null)
+  const [budgetDraft, setBudgetDraft] = useState<Partial<BudgetDraft> | null>(null)
+  const [budgetStep, setBudgetStep] = useState<BudgetGuidedStep>("idle")
+
   const { parseTransaction } = useAITransaction()
 
-  const addMessage = (msg: Omit<Message, "id">) => {
-    const id = `${msg.role}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
-    setMessages((prev) => [...prev, { ...msg, id }])
+  const addMessage = (message: Omit<Message, "id">) => {
+    const id = `${message.role}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    setMessages((prev) => [...prev, { ...message, id }])
+  }
+
+  const resolveMerchantPipeline = async (
+    apiKey: string,
+    rawInput: string,
+    context: string,
+    mode: "auto" | "force-web" = "auto"
+  ): Promise<MerchantResolution> => {
+    const memoryHit = await lookupMerchantMemory(user?.uid, rawInput)
+    if (memoryHit) return memoryHit
+
+    const aiEnhanced = await enhanceMerchant(apiKey, rawInput, context)
+    if (mode !== "force-web" && aiEnhanced && aiEnhanced.confidence >= 0.7) {
+      await rememberMerchant(user?.uid, aiEnhanced).catch(() => undefined)
+      return aiEnhanced
+    }
+
+    const shouldTryWeb =
+      mode === "force-web" ||
+      !aiEnhanced ||
+      aiEnhanced.confidence < 0.4
+
+    if (shouldTryWeb) {
+      const webResult = await merchantWebFallback(rawInput)
+      if (webResult && webResult.confidence >= 0.4) {
+        await rememberMerchant(user?.uid, webResult).catch(() => undefined)
+        return webResult
+      }
+    }
+
+    if (aiEnhanced) return aiEnhanced
+    return fallbackMerchantResolution(rawInput)
+  }
+
+  const saveMerchantLearningFromDraft = async (draft: TransactionDraft) => {
+    const payload: MerchantResolution = {
+      rawInput: draft.merchantRawInput ?? draft.transaction,
+      normalizedName: draft.transaction,
+      merchantType: draft.merchantType ?? "other",
+      category: safeCategory(draft.category) as MerchantResolution["category"],
+      tags: Array.isArray(draft.merchantTags) ? draft.merchantTags : [],
+      confidence: typeof draft.merchantConfidence === "number" ? draft.merchantConfidence : 0.7,
+      source: "ai",
+    }
+    await rememberMerchant(user?.uid, payload).catch(() => undefined)
   }
 
   const startGuidedFlow = () => {
     if (loading) return
+    const activeLanguage = languageMode ?? "english"
+    setBudgetDraft(null)
+    setBudgetStep("idle")
     setPendingDraft({})
     setGuidedStep("name")
-    addMessage({ role: "assistant", content: `Sure! Let's log a transaction. 📝\n\nWhat did you spend on (or receive)? *(e.g. Groceries, Netflix, Salary, or say it naturally like "MXPlayer pe kiye the")*` })
+    setAssistantMode("expense_logging")
+    addMessage({
+      role: "assistant",
+      content: localizeByMode(activeLanguage, {
+        english: "Sure. Let's log a transaction.\n\nWhat did you spend on, or what did you receive?",
+        hinglish: "Sure. Chalo transaction log karte hain.\n\nKis cheez par spend kiya tha, ya kya receive hua?",
+        hindi: "",
+      }),
+    })
+  }
+
+  const startBudgetFlow = (seed?: Partial<BudgetDraft>) => {
+    if (loading) return
+    const activeLanguage = languageMode ?? "english"
+    const nextDraft = seed ?? {}
+    const missing = budgetMissingFields(nextDraft)
+
+    setPendingDraft(null)
+    setGuidedStep("idle")
+    setBudgetDraft(nextDraft)
+    setAssistantMode("budgeting")
+
+    if (missing.length === 0) {
+      setBudgetStep("confirm")
+      addMessage({
+        role: "assistant",
+        content: buildBudgetConfirmCard(nextDraft as BudgetDraft, activeLanguage),
+      })
+      return
+    }
+
+    setBudgetStep(missing[0])
+    addMessage({
+      role: "assistant",
+      content: localizeByMode(activeLanguage, {
+        english: `Sure. Let's set a budget.\n\n${buildBudgetMissingQuestion(missing, nextDraft)}`,
+        hinglish: `Theek hai. Budget set karte hain.\n\n${buildBudgetMissingQuestion(missing, nextDraft)}`,
+        hindi: "",
+      }),
+    })
   }
 
   const cancelGuidedFlow = () => {
+    const activeLanguage = languageMode ?? "english"
     setPendingDraft(null)
     setGuidedStep("idle")
-    addMessage({ role: "assistant", content: "Transaction entry cancelled. Anything else I can help with?" })
+    setAssistantMode("conversation")
+    addMessage({
+      role: "assistant",
+      content: localizeByMode(activeLanguage, {
+        english: "Transaction entry cancelled. Anything else?",
+        hinglish: "Transaction entry cancel kar diya. Aur kuch?",
+        hindi: "",
+      }),
+    })
+  }
+
+  const cancelBudgetFlow = () => {
+    const activeLanguage = languageMode ?? "english"
+    setBudgetDraft(null)
+    setBudgetStep("idle")
+    setAssistantMode("conversation")
+    addMessage({
+      role: "assistant",
+      content: localizeByMode(activeLanguage, {
+        english: "Budget setup cancelled. Anything else?",
+        hinglish: "Budget setup cancel kar diya. Aur kuch?",
+        hindi: "",
+      }),
+    })
   }
 
   const sendMessage = async (content: string) => {
     if (!content.trim() || loading) return
 
+    const trimmedContent = content.trim()
+    const nextLanguageMode = detectLanguageMode(trimmedContent, languageMode)
+    if (nextLanguageMode !== languageMode) {
+      setLanguageMode(nextLanguageMode)
+    }
+
+    const flowActive = guidedStep !== "idle" || !!pendingDraft || budgetStep !== "idle"
+    const nextAssistantMode =
+      budgetStep !== "idle"
+        ? "budgeting"
+        : classifyAssistantMode(trimmedContent, assistantMode, flowActive)
+    if (nextAssistantMode !== assistantMode) {
+      setAssistantMode(nextAssistantMode)
+    }
+
     const apiKey = import.meta.env.VITE_GROQ_API_KEY as string
-    if (!apiKey) {
-      addMessage({ role: "assistant", content: "⚠️ Groq API key not found. Add VITE_GROQ_API_KEY to your .env and restart." })
-      return
-    }
 
-    // Global cancel
-    if (/^(cancel|stop|quit|exit|abort|nahi|nope)$/i.test(content.trim()) && (guidedStep !== "idle" || pendingDraft || bulkState)) {
-      setMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: "user", content }])
+    if (/^(cancel|stop|quit|exit|abort|nahi|nope)$/i.test(trimmedContent) && (guidedStep !== "idle" || pendingDraft || bulkState || lookupState || budgetStep !== "idle" || budgetDraft)) {
+      setMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: "user", content: trimmedContent }])
       setBulkState(null)
-      cancelGuidedFlow()
+      setLookupState(null)
+      if (budgetStep !== "idle" || budgetDraft) cancelBudgetFlow()
+      else cancelGuidedFlow()
       return
     }
 
-    const userMsg: Message = { id: `u-${Date.now()}`, role: "user", content: content.trim() }
+    const userMsg: Message = { id: `u-${Date.now()}`, role: "user", content: trimmedContent }
     setMessages((prev) => [...prev, userMsg])
     setLoading(true)
 
     try {
       const reply = content.toLowerCase().trim()
       const isYes = /^(yes|y|confirm|ok|haan|ha|sure|add|add it|yep|yeah)$/i.test(reply)
-      const isNo  = /^(no|n|nahi|nope|don'?t|dont|skip|cancel)$/i.test(reply)
+      const isNo = /^(no|n|nahi|nope|don'?t|dont|skip|cancel)$/i.test(reply)
 
-      // ════════════════════════════════════════════════════════════════════
-      // BULK FLOW
-      // ════════════════════════════════════════════════════════════════════
       if (bulkState) {
         if (bulkState.step === "preview") {
           if (isYes) {
@@ -537,17 +1451,17 @@ export function useAIChat({
               const parts: string[] = []
               if (added.length > 0) {
                 parts.push(
-                  `✅ Added **${added.length}** transaction${added.length > 1 ? "s" : ""}:\n` +
-                  added.map((d) => `  • **${d.transaction}** — ₹${(d.amount as number).toLocaleString("en-IN")} (${d.date})`).join("\n")
+                  `Added ${added.length} transaction(s):\n` +
+                  added.map((d) => `- ${d.transaction} - Rs.${(d.amount as number).toLocaleString("en-IN")} (${d.date})`).join("\n")
                 )
               }
-              if (failed.length > 0) parts.push(`⚠️ Failed to add: ${failed.map((n) => `**${n}**`).join(", ")}`)
+              if (failed.length > 0) parts.push(`Failed to add: ${failed.join(", ")}`)
               if (bulkState.duplicates.length > 0) {
                 setBulkState({ ...bulkState, step: "dup-ask" })
                 parts.push(buildDupAskCard(bulkState.duplicates))
               } else {
                 setBulkState(null)
-                parts.push("All done! Anything else?")
+                parts.push("All done.")
               }
               addMessage({ role: "assistant", content: parts.join("\n\n") })
             } else {
@@ -556,9 +1470,9 @@ export function useAIChat({
             }
           } else if (isNo) {
             setBulkState(null)
-            addMessage({ role: "assistant", content: "Import cancelled. Let me know if you want to try again!" })
+            addMessage({ role: "assistant", content: "Import cancelled." })
           } else {
-            addMessage({ role: "assistant", content: `Please reply **yes** to confirm or **no** to cancel.\n\n${buildBulkPreviewCard(bulkState.unique, bulkState.duplicates)}` })
+            addMessage({ role: "assistant", content: `Please reply yes or no.\n\n${buildBulkPreviewCard(bulkState.unique, bulkState.duplicates)}` })
           }
           setLoading(false)
           return
@@ -571,182 +1485,500 @@ export function useAIChat({
             const parts: string[] = []
             if (added.length > 0) {
               parts.push(
-                `✅ Added **${added.length}** duplicate transaction${added.length > 1 ? "s" : ""} too:\n` +
-                added.map((d) => `  • **${d.transaction}** — ₹${(d.amount as number).toLocaleString("en-IN")} (${d.date})`).join("\n")
+                `Added ${added.length} duplicate transaction(s):\n` +
+                added.map((d) => `- ${d.transaction} - Rs.${(d.amount as number).toLocaleString("en-IN")} (${d.date})`).join("\n")
               )
             }
-            if (failed.length > 0) parts.push(`⚠️ Failed: ${failed.map((n) => `**${n}**`).join(", ")}`)
-            addMessage({ role: "assistant", content: parts.join("\n\n") + "\n\nAll done! Anything else?" })
+            if (failed.length > 0) parts.push(`Failed: ${failed.join(", ")}`)
+            addMessage({ role: "assistant", content: `${parts.join("\n\n")}\n\nAll done.` })
           } else if (isNo) {
             setBulkState(null)
-            addMessage({ role: "assistant", content: "Got it — duplicates skipped. All done! Anything else?" })
+            addMessage({ role: "assistant", content: "Duplicates skipped. All done." })
           } else {
-            addMessage({ role: "assistant", content: "Please reply **yes** to add the duplicates or **no** to skip them." })
+            addMessage({ role: "assistant", content: 'Please reply "yes" to add duplicates or "no" to skip.' })
           }
           setLoading(false)
           return
         }
       }
 
-      // ════════════════════════════════════════════════════════════════════
-      // GUIDED FLOW  — name step uses GPT-4o-mini, rest unchanged
-      // ════════════════════════════════════════════════════════════════════
-      if (guidedStep !== "idle" && guidedStep !== "done") {
-        switch (guidedStep) {
-
-          // ── NAME STEP: GPT-4o-mini intelligently parses the raw input ───
-          case "name": {
-            const aiResult = await parseTransaction(content.trim())
-
-            let name:     string
-            let category: string
-            let type:     string
-            let amount:   number | undefined
-            let method:   string | undefined
-            let date:     string
-
-            if (aiResult && aiResult.confidence > 0.4) {
-              name     = aiResult.transaction
-              category = VALID_CATEGORIES.includes(aiResult.category) ? aiResult.category : inferCategory(aiResult.transaction)
-              type     = aiResult.type ?? (category === "Income" ? "Credit" : "Debit")
-              date     = aiResult.date ?? format(new Date(), "yyyy-MM-dd")
-              amount   = aiResult.amount ?? undefined
-              method   = (aiResult.method && VALID_METHODS.includes(aiResult.method)) ? aiResult.method : undefined
-            } else {
-              // Fallback: local regex extraction
-              name     = extractEntityName(content.trim())
-              category = inferCategory(name)
-              type     = category === "Income" ? "Credit" : "Debit"
-              date     = format(new Date(), "yyyy-MM-dd")
-              amount   = undefined
-              method   = undefined
+      if (budgetStep !== "idle") {
+        switch (budgetStep) {
+          case "category": {
+            if (parseBudgetDuration(content)) {
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: "I need a budget category first (for example Food or Utilities).",
+                  hinglish: "Pehle budget category chahiye (jaise Food ya Utilities).",
+                  hindi: "",
+                }),
+              })
+              setLoading(false)
+              return
             }
 
-            const newDraft: Partial<TransactionDraft> = {
-              transaction: name,
+            const category =
+              extractBudgetCategory(content) ??
+              (content.trim().length >= 2 ? toTitleCase(content.replace(/\bbudget\b/gi, "").trim()) : undefined)
+            if (!category) {
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: "Please share a category name, for example Food, Utilities, or Transport.",
+                  hinglish: "Category ka naam bhejo, jaise Food, Utilities, ya Transport.",
+                  hindi: "",
+                }),
+              })
+              setLoading(false)
+              return
+            }
+
+            const nextDraft = { ...(budgetDraft ?? {}), category }
+            setBudgetDraft(nextDraft)
+            const missing = budgetMissingFields(nextDraft)
+            if (missing.length === 0) {
+              setBudgetStep("confirm")
+              addMessage({ role: "assistant", content: buildBudgetConfirmCard(nextDraft as BudgetDraft, nextLanguageMode) })
+            } else {
+              setBudgetStep(missing[0])
+              addMessage({ role: "assistant", content: buildBudgetMissingQuestion(missing, nextDraft) })
+            }
+            setLoading(false)
+            return
+          }
+
+          case "amount": {
+            const amount = parseBudgetAmount(content)
+            if (!amount) {
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: "That amount looks invalid. Try a number like 5000.",
+                  hinglish: "Amount valid nahi lag raha. 5000 jaisa number bhejo.",
+                  hindi: "",
+                }),
+              })
+              setLoading(false)
+              return
+            }
+
+            const nextDraft = { ...(budgetDraft ?? {}), amount }
+            setBudgetDraft(nextDraft)
+            const missing = budgetMissingFields(nextDraft)
+            if (missing.length === 0) {
+              setBudgetStep("confirm")
+              addMessage({ role: "assistant", content: buildBudgetConfirmCard(nextDraft as BudgetDraft, nextLanguageMode) })
+            } else {
+              setBudgetStep(missing[0])
+              addMessage({ role: "assistant", content: buildBudgetMissingQuestion(missing, nextDraft) })
+            }
+            setLoading(false)
+            return
+          }
+
+          case "duration": {
+            const duration = parseBudgetDuration(content)
+            if (!duration) {
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: "Choose one: monthly, 3 months, 6 months, yearly, or timeless.",
+                  hinglish: "Inme se choose karo: monthly, 3 months, 6 months, yearly, ya timeless.",
+                  hindi: "",
+                }),
+              })
+              setLoading(false)
+              return
+            }
+
+            const nextDraft = { ...(budgetDraft ?? {}), duration }
+            setBudgetDraft(nextDraft)
+            const missing = budgetMissingFields(nextDraft)
+            if (missing.length === 0) {
+              setBudgetStep("confirm")
+              addMessage({ role: "assistant", content: buildBudgetConfirmCard(nextDraft as BudgetDraft, nextLanguageMode) })
+            } else {
+              setBudgetStep(missing[0])
+              addMessage({ role: "assistant", content: buildBudgetMissingQuestion(missing, nextDraft) })
+            }
+            setLoading(false)
+            return
+          }
+
+          case "confirm": {
+            if (!budgetDraft) {
+              setBudgetStep("idle")
+              setLoading(false)
+              return
+            }
+
+            const correction = !isYes && !isNo ? detectBudgetCorrection(content) : null
+            if (correction) {
+              const corrected: Partial<BudgetDraft> = { ...budgetDraft }
+              if (correction.field === "amount") corrected.amount = correction.value as number
+              if (correction.field === "duration") corrected.duration = correction.value as BudgetDraft["duration"]
+              if (correction.field === "category") corrected.category = correction.value as string
+
+              setBudgetDraft(corrected)
+              const missing = budgetMissingFields(corrected)
+              if (missing.length > 0) {
+                setBudgetStep(missing[0])
+                addMessage({ role: "assistant", content: buildBudgetMissingQuestion(missing, corrected) })
+              } else {
+                setBudgetStep("confirm")
+                addMessage({ role: "assistant", content: buildBudgetConfirmCard(corrected as BudgetDraft, nextLanguageMode) })
+              }
+              setLoading(false)
+              return
+            }
+
+            if (isNo) {
+              cancelBudgetFlow()
+              setLoading(false)
+              return
+            }
+
+            if (!isYes) {
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: 'Reply "yes" to confirm, "no" to cancel, or tell me what to change.',
+                  hinglish: '"yes" se confirm karo, "no" se cancel karo, ya kya change karna hai bolo.',
+                  hindi: "",
+                }),
+              })
+              setLoading(false)
+              return
+            }
+
+            const missing = budgetMissingFields(budgetDraft)
+            if (missing.length > 0) {
+              setBudgetStep(missing[0])
+              addMessage({ role: "assistant", content: buildBudgetMissingQuestion(missing, budgetDraft) })
+              setLoading(false)
+              return
+            }
+
+            const finalDraft = budgetDraft as BudgetDraft
+            const result = await onAddBudget({
+              category: finalDraft.category,
+              amount: finalDraft.amount,
+              duration: finalDraft.duration,
+            })
+
+            if (result?.error) {
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: `Could not create budget: ${result.error}`,
+                  hinglish: `Budget create nahi hua: ${result.error}`,
+                  hindi: "",
+                }),
+              })
+              setLoading(false)
+              return
+            }
+
+            setBudgetDraft(null)
+            setBudgetStep("idle")
+            setAssistantMode("conversation")
+            addMessage({
+              role: "assistant",
+              content: localizeByMode(nextLanguageMode, {
+                english: `Done. ${finalDraft.category} budget of Rs.${finalDraft.amount.toLocaleString("en-IN")} (${BUDGET_DURATION_LABELS[finalDraft.duration as keyof typeof BUDGET_DURATION_LABELS]}) is now active and synced to your Budget page.`,
+                hinglish: `Done. ${finalDraft.category} ka Rs.${finalDraft.amount.toLocaleString("en-IN")} budget (${BUDGET_DURATION_LABELS[finalDraft.duration as keyof typeof BUDGET_DURATION_LABELS]}) set ho gaya, Budget page par sync ho chuka hai.`,
+                hindi: "",
+              }),
+            })
+            setLoading(false)
+            return
+          }
+
+        }
+      }
+
+      if (guidedStep !== "idle" && guidedStep !== "done") {
+        switch (guidedStep) {
+          case "name": {
+            if (!apiKey) {
+              addMessage({ role: "assistant", content: "AI is not configured yet. Please add VITE_GROQ_API_KEY in .env." })
+              break
+            }
+
+            const aiResult = (await parseTransaction(content.trim())) ?? {
+              transaction: content.trim(),
+              amount: null,
+              category: "Other",
+              type: "Debit" as const,
+              method: null,
+              date: format(new Date(), "yyyy-MM-dd"),
+              confidence: 0.35,
+              reasoning: "Used best-effort fallback from raw text.",
+            }
+            const parseConfidence = aiResult.confidence
+
+            const merchantInput = aiResult.transaction || content.trim()
+            const merchant = await resolveMerchantPipeline(
+              apiKey,
+              merchantInput,
+              content.trim(),
+              parseConfidence < 0.4 ? "force-web" : "auto"
+            )
+
+            const category = aiResult.category !== "Other" ? safeCategory(aiResult.category) : safeCategory(merchant.category)
+            const inferredType =
+              aiResult.type ?? (category === "Income" ? "Credit" : "Debit")
+            const type =
+              category === "Income"
+                ? "Credit"
+                : inferredType === "Credit" && !/\b(salary|income|refund|cashback|bonus|interest|received)\b/i.test(content)
+                  ? "Debit"
+                  : inferredType
+
+            const amount = typeof aiResult.amount === "number" ? aiResult.amount : undefined
+            const method = isValidMethod(aiResult.method) ? aiResult.method : undefined
+            const date = aiResult.date ?? format(new Date(), "yyyy-MM-dd")
+
+            const draft: Partial<TransactionDraft> = {
+              transaction: merchant.normalizedName,
               category,
               type,
               date,
               status: "Completed",
+              merchantRawInput: merchantInput,
+              merchantType: merchant.merchantType,
+              merchantTags: merchant.tags,
+              merchantConfidence: merchant.confidence,
               ...(amount !== undefined ? { amount } : {}),
-              ...(method            ? { method } : {}),
+              ...(method ? { method } : {}),
             }
-            setPendingDraft(newDraft)
+            setPendingDraft(draft)
 
-            const inferMsg = category !== "Other"
-              ? `\n\n*(Auto-detected: **${category}** · **${type}** — tell me if that's wrong)*`
-              : ""
+            const mergedConfidence = Math.max(parseConfidence, merchant.confidence)
+            if (mergedConfidence >= 0.4 && mergedConfidence < 0.7) {
+              setGuidedStep("amount")
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: `I understood this as "${merchant.normalizedName}". If that looks right, share the amount.`,
+                  hinglish: `Lag raha hai ye "${merchant.normalizedName}" hai. Sahi hai toh amount bata do.`,
+                  hindi: "",
+                }),
+              })
+              break
+            }
+            if (mergedConfidence < 0.4) {
+              setGuidedStep("amount")
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: `I made a best guess: "${merchant.normalizedName}". If the name is different, correct it now. Otherwise, share the amount.`,
+                  hinglish: `Best guess "${merchant.normalizedName}" liya hai. Merchant name alag ho toh sahi naam likh do, warna amount bata do.`,
+                  hindi: "",
+                }),
+              })
+              break
+            }
 
-            // Smart step-skip: if AI already got amount + method → go straight to confirm
+            const autoTag = category !== "Other" ? `\n\nAuto-detected: ${category} / ${type}.` : ""
             if (amount !== undefined && method) {
               setGuidedStep("confirm")
-              addMessage({ role: "assistant", content: `Got it — **${name}** for **₹${amount.toLocaleString("en-IN")}** via **${method}**.${inferMsg}\n\n${buildConfirmCard(newDraft)}` })
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: `Got it - ${merchant.normalizedName} for Rs.${amount.toLocaleString("en-IN")} via ${method}.${autoTag}\n\n${buildConfirmCard(draft, nextLanguageMode)}`,
+                  hinglish: `Done - ${merchant.normalizedName} ka Rs.${amount.toLocaleString("en-IN")} ${method} se.${autoTag}\n\n${buildConfirmCard(draft, nextLanguageMode)}`,
+                  hindi: "",
+                }),
+              })
             } else if (amount !== undefined) {
               setGuidedStep("method")
               addMessage({
                 role: "assistant",
-                content: `Got it — **${name}** for **₹${amount.toLocaleString("en-IN")}**.${inferMsg}\n\nHow did you pay / receive?\n- Cash\n- UPI\n- Credit Card\n- Debit Card\n- Bank Transfer\n- Net Banking`,
+                content: localizeByMode(nextLanguageMode, {
+                  english: `Got it - ${merchant.normalizedName} for Rs.${amount.toLocaleString("en-IN")}.${autoTag}\n\nHow did you pay or receive?\n- Cash\n- UPI\n- Credit Card\n- Debit Card\n- Bank Transfer\n- Net Banking`,
+                  hinglish: `Theek hai - ${merchant.normalizedName} ka Rs.${amount.toLocaleString("en-IN")} note kar liya.${autoTag}\n\nPayment kaise hua?\n- Cash\n- UPI\n- Credit Card\n- Debit Card\n- Bank Transfer\n- Net Banking`,
+                  hindi: "",
+                }),
               })
             } else {
               setGuidedStep("amount")
-              addMessage({ role: "assistant", content: `Got it — **${name}**.${inferMsg}\n\nHow much? *(just the number, e.g. 500)*` })
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: `Got it - ${merchant.normalizedName}.${autoTag}\n\nHow much?`,
+                  hinglish: `Theek hai - ${merchant.normalizedName}.${autoTag}\n\nKitne ka tha?`,
+                  hindi: "",
+                }),
+              })
             }
             break
           }
 
           case "amount": {
-            const amount = parseFloat(content.replace(/[₹,\s]/g, "").replace(/rs\.?|inr|rupees?/gi, ""))
-            if (isNaN(amount) || amount <= 0) {
-              addMessage({ role: "assistant", content: "That doesn't look like a valid amount. Please enter a number like **500** or **1,200**." })
+            const amount = parseFloat(content.replace(/[^0-9.]/g, ""))
+            if (Number.isNaN(amount) || amount <= 0) {
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: "That does not look like a valid amount. Try a number like 500 or 1200.",
+                  hinglish: "Ye valid amount nahi lag raha. 500 ya 1200 jaisa number try karo.",
+                  hindi: "",
+                }),
+              })
               break
             }
             const updatedDraft = { ...pendingDraft, amount }
             setPendingDraft(updatedDraft)
             if (updatedDraft.category && updatedDraft.type) {
               setGuidedStep("method")
-              addMessage({ role: "assistant", content: `**₹${amount.toLocaleString("en-IN")}** noted.\n\nHow did you pay / receive?\n- Cash\n- UPI\n- Credit Card\n- Debit Card\n- Bank Transfer\n- Net Banking` })
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: `Noted Rs.${amount.toLocaleString("en-IN")}.\n\nHow did you pay or receive?\n- Cash\n- UPI\n- Credit Card\n- Debit Card\n- Bank Transfer\n- Net Banking`,
+                  hinglish: `Rs.${amount.toLocaleString("en-IN")} note kar liya.\n\nPayment kaise hua?\n- Cash\n- UPI\n- Credit Card\n- Debit Card\n- Bank Transfer\n- Net Banking`,
+                  hindi: "",
+                }),
+              })
             } else {
               setGuidedStep("category")
-              addMessage({ role: "assistant", content: `**₹${amount.toLocaleString("en-IN")}** noted.\n\nWhich category fits best?\n- Food\n- Shopping\n- Transport\n- Utilities\n- Health\n- Entertainment\n- Subscription\n- Other` })
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: `Noted Rs.${amount.toLocaleString("en-IN")}.\n\nWhich category fits?\n- Food\n- Shopping\n- Transport\n- Utilities\n- Health\n- Entertainment\n- Subscription\n- Income\n- Other`,
+                  hinglish: `Rs.${amount.toLocaleString("en-IN")} note kar liya.\n\nKaunsi category fit hoti hai?\n- Food\n- Shopping\n- Transport\n- Utilities\n- Health\n- Entertainment\n- Subscription\n- Income\n- Other`,
+                  hindi: "",
+                }),
+              })
             }
             break
           }
 
           case "category": {
-            const cat          = guidedCategoryFromReply(content)
-            const inferredType = cat === "Income" ? "Credit" : "Debit"
-            const updatedDraft = { ...pendingDraft, category: cat, type: inferredType }
+            const category = guidedCategoryFromReply(content)
+            const type = category === "Income" ? "Credit" : "Debit"
+            const updatedDraft = { ...pendingDraft, category, type }
             setPendingDraft(updatedDraft)
             setGuidedStep("method")
-            addMessage({ role: "assistant", content: `Category: **${cat}** · Type: **${inferredType}**.\n\nHow did you pay / receive?\n- Cash\n- UPI\n- Credit Card\n- Debit Card\n- Bank Transfer\n- Net Banking` })
+            addMessage({
+              role: "assistant",
+              content: localizeByMode(nextLanguageMode, {
+                english: `Category: ${category}. Type: ${type}.\n\nHow did you pay or receive?\n- Cash\n- UPI\n- Credit Card\n- Debit Card\n- Bank Transfer\n- Net Banking`,
+                hinglish: `Category: ${category}. Type: ${type}.\n\nPayment kaise hua?\n- Cash\n- UPI\n- Credit Card\n- Debit Card\n- Bank Transfer\n- Net Banking`,
+                hindi: "",
+              }),
+            })
             break
           }
 
           case "method": {
-            const method     = guidedMethodFromReply(content)
+            const method = guidedMethodFromReply(content)
             const finalDraft = { ...pendingDraft, method } as TransactionDraft
             setPendingDraft(finalDraft)
             setGuidedStep("confirm")
-            addMessage({ role: "assistant", content: buildConfirmCard(finalDraft) })
+            addMessage({ role: "assistant", content: buildConfirmCard(finalDraft, nextLanguageMode) })
             break
           }
 
           case "confirm": {
             const correction = !isYes && !isNo ? detectCorrection(content) : null
             if (correction) {
-              const corrected = {
-                ...pendingDraft,
-                [correction.field]: correction.field === "amount"
-                  ? parseFloat(correction.value)
-                  : correction.field === "transaction"
-                    ? (correction.value.charAt(0).toUpperCase() + correction.value.slice(1))
-                    : correction.value,
-              } as Partial<TransactionDraft>
+              const corrected = { ...pendingDraft } as Partial<TransactionDraft>
               if (correction.field === "transaction") {
-                corrected.category = inferCategory(correction.value)
-                corrected.type     = corrected.category === "Income" ? "Credit" : "Debit"
+                if (apiKey) {
+                  const merchant = await resolveMerchantPipeline(apiKey, correction.value, correction.value)
+                  corrected.transaction = merchant.normalizedName
+                  corrected.merchantRawInput = correction.value
+                  corrected.merchantType = merchant.merchantType
+                  corrected.merchantTags = merchant.tags
+                  corrected.merchantConfidence = merchant.confidence
+                  if (!corrected.category || corrected.category === "Other") {
+                    corrected.category = merchant.category
+                  }
+                  corrected.type = corrected.category === "Income" ? "Credit" : "Debit"
+                } else {
+                  corrected.transaction = correction.value
+                }
+              } else if (correction.field === "amount") {
+                corrected.amount = parseFloat(correction.value)
+              } else {
+                if (correction.field === "category") corrected.category = correction.value
+                if (correction.field === "type") corrected.type = correction.value
+                if (correction.field === "method") corrected.method = correction.value
               }
               setPendingDraft(corrected)
-              addMessage({ role: "assistant", content: `Updated! ${buildConfirmCard(corrected)}` })
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: `Updated.\n\n${buildConfirmCard(corrected, nextLanguageMode)}`,
+                  hinglish: `Update kar diya.\n\n${buildConfirmCard(corrected, nextLanguageMode)}`,
+                  hindi: "",
+                }),
+              })
               break
             }
+
             if (isYes && pendingDraft) {
-              const draft  = pendingDraft as TransactionDraft
+              const draft = pendingDraft as TransactionDraft
               const result = await onAddTransaction({
-                transaction: draft.transaction, category: draft.category,
-                amount: draft.amount, date: draft.date, type: draft.type,
-                method: draft.method, status: "Completed",
+                transaction: draft.transaction,
+                category: safeCategory(draft.category),
+                amount: draft.amount,
+                date: draft.date,
+                type: draft.type,
+                method: safeMethod(draft.method),
+                status: "Completed",
               })
-              setPendingDraft(null); setGuidedStep("idle")
+
+              if (!result?.error) {
+                await saveMerchantLearningFromDraft(draft)
+              }
+
+              setPendingDraft(null)
+              setGuidedStep("idle")
+              setAssistantMode("conversation")
               addMessage({
                 role: "assistant",
                 content: result?.error
-                  ? `⚠️ Failed to add: ${result.error}`
-                  : `✅ Done! **${draft.transaction}** of **₹${draft.amount.toLocaleString("en-IN")}** has been added.\n\nAnything else you'd like to track?`,
+                  ? localizeByMode(nextLanguageMode, {
+                    english: `Failed to add: ${result.error}`,
+                    hinglish: `Add nahi ho paya: ${result.error}`,
+                    hindi: "",
+                  })
+                  : localizeByMode(nextLanguageMode, {
+                    english: `Done. ${draft.transaction} of Rs.${draft.amount.toLocaleString("en-IN")} has been added.`,
+                    hinglish: `Done. ${draft.transaction} ka Rs.${draft.amount.toLocaleString("en-IN")} add ho gaya.`,
+                    hindi: "",
+                  }),
               })
             } else if (isNo) {
               cancelGuidedFlow()
             } else {
-              addMessage({ role: "assistant", content: `Please reply **yes** to confirm, **no** to cancel, or tell me what to fix *(e.g. "name is Netflix", "category is Food")*.` })
+              addMessage({
+                role: "assistant",
+                content: localizeByMode(nextLanguageMode, {
+                  english: 'Reply "yes" to confirm, "no" to cancel, or tell me what to fix.',
+                  hinglish: '"yes" se confirm karo, "no" se cancel karo, ya jo fix karna hai wo batao.',
+                  hindi: "",
+                }),
+              })
             }
             break
           }
         }
+
         setLoading(false)
         return
       }
 
-      // ════════════════════════════════════════════════════════════════════
-      // FREE-TEXT FLOW  (Groq / Llama 3.1)
-      // ════════════════════════════════════════════════════════════════════
-
       const bulkDrafts = detectBulkImport(content)
       if (bulkDrafts) {
-        const unique:     Partial<TransactionDraft>[] = []
+        const unique: Partial<TransactionDraft>[] = []
         const duplicates: Partial<TransactionDraft>[] = []
-        for (const d of bulkDrafts) {
-          if (isDuplicate(d, transactions)) duplicates.push(d)
-          else                              unique.push(d)
+        for (const draft of bulkDrafts) {
+          if (isDuplicate(draft, transactions)) duplicates.push(draft)
+          else unique.push(draft)
         }
         setBulkState({ step: "preview", unique, duplicates })
         addMessage({ role: "assistant", content: buildBulkPreviewCard(unique, duplicates) })
@@ -757,53 +1989,119 @@ export function useAIChat({
       if (pendingDraft && (pendingDraft as TransactionDraft).method) {
         const correction = !isYes && !isNo ? detectCorrection(content) : null
         if (correction) {
-          const corrected = {
-            ...pendingDraft,
-            [correction.field]: correction.field === "amount"
-              ? parseFloat(correction.value)
-              : correction.field === "transaction"
-                ? (correction.value.charAt(0).toUpperCase() + correction.value.slice(1))
-                : correction.value,
-          } as Partial<TransactionDraft>
-          if (correction.field === "transaction") {
-            corrected.category = inferCategory(correction.value)
-            corrected.type     = corrected.category === "Income" ? "Credit" : "Debit"
+          const corrected = { ...pendingDraft } as Partial<TransactionDraft>
+          if (correction.field === "amount") {
+            corrected.amount = parseFloat(correction.value)
+          } else if (correction.field === "transaction") {
+            corrected.transaction = correction.value
+          } else if (correction.field === "category") {
+            corrected.category = correction.value
+          } else if (correction.field === "type") {
+            corrected.type = correction.value
+          } else if (correction.field === "method") {
+            corrected.method = correction.value
           }
           setPendingDraft(corrected)
-          addMessage({ role: "assistant", content: `Updated! ${buildConfirmCard(corrected)}` })
+          addMessage({
+            role: "assistant",
+            content: localizeByMode(nextLanguageMode, {
+              english: `Updated.\n\n${buildConfirmCard(corrected, nextLanguageMode)}`,
+              hinglish: `Update kar diya.\n\n${buildConfirmCard(corrected, nextLanguageMode)}`,
+              hindi: "",
+            }),
+          })
           setLoading(false)
           return
         }
+
         if (isYes) {
-          const draft  = pendingDraft as TransactionDraft
+          const draft = pendingDraft as TransactionDraft
           const result = await onAddTransaction({
-            transaction: draft.transaction, category: draft.category,
-            amount: draft.amount, date: draft.date, type: draft.type,
-            method: draft.method, status: "Completed",
+            transaction: draft.transaction,
+            category: safeCategory(draft.category),
+            amount: draft.amount,
+            date: draft.date,
+            type: draft.type,
+            method: safeMethod(draft.method),
+            status: "Completed",
           })
+
+          if (!result?.error) {
+            await saveMerchantLearningFromDraft(draft)
+          }
+
           setPendingDraft(null)
+          setGuidedStep("idle")
+          setAssistantMode("conversation")
           addMessage({
             role: "assistant",
             content: result?.error
-              ? `⚠️ Failed: ${result.error}`
-              : `✅ Done! **${draft.transaction}** of **₹${draft.amount.toLocaleString("en-IN")}** has been added. Anything else?`,
+              ? localizeByMode(nextLanguageMode, {
+                english: `Failed: ${result.error}`,
+                hinglish: `Failed: ${result.error}`,
+                hindi: "",
+              })
+              : localizeByMode(nextLanguageMode, {
+                english: `Done. ${draft.transaction} of Rs.${draft.amount.toLocaleString("en-IN")} has been added.`,
+                hinglish: `Done. ${draft.transaction} ka Rs.${draft.amount.toLocaleString("en-IN")} add ho gaya.`,
+                hindi: "",
+              }),
           })
           setLoading(false)
           return
         }
+
         if (isNo) {
           setPendingDraft(null)
-          addMessage({ role: "assistant", content: "Okay, cancelled! Let me know if you'd like to add anything else." })
+          setGuidedStep("idle")
+          setAssistantMode("conversation")
+          addMessage({
+            role: "assistant",
+            content: localizeByMode(nextLanguageMode, {
+              english: "Cancelled.",
+              hinglish: "Cancel kar diya.",
+              hindi: "",
+            }),
+          })
           setLoading(false)
           return
         }
       }
 
       if (pendingDraft && !(pendingDraft as TransactionDraft).method) {
-        const updated = fillDraftFromReply(content, pendingDraft)
-        const missing = getMissingFields(updated)
-        setPendingDraft(updated)
-        addMessage({ role: "assistant", content: missing.length > 0 ? buildMissingFieldQuestion(missing, updated) : buildConfirmCard(updated) })
+        const updatedDraft = fillDraftFromReply(content, pendingDraft)
+        const missing = getMissingFields(updatedDraft)
+        setPendingDraft(updatedDraft)
+
+        if (missing.length > 0) {
+          const nextStep = missing[0]
+          if (nextStep === "amount") setGuidedStep("amount")
+          else if (nextStep === "method") setGuidedStep("method")
+          else if (nextStep === "category") setGuidedStep("category")
+          else setGuidedStep("confirm")
+          addMessage({ role: "assistant", content: buildMissingFieldQuestion(missing, updatedDraft) })
+        } else {
+          setGuidedStep("confirm")
+          addMessage({ role: "assistant", content: buildConfirmCard(updatedDraft, nextLanguageMode) })
+        }
+        setLoading(false)
+        return
+      }
+
+      if (lookupState) {
+        const selectedNames = resolveLookupSelection(content, lookupState)
+        if (selectedNames.length === 0) {
+          addMessage({ role: "assistant", content: 'Please reply with number(s) or say "all these".' })
+          setLoading(false)
+          return
+        }
+
+        const rows = filterTransactionsByNames(transactions, selectedNames)
+        addMessage({
+          role: "assistant",
+          content: buildTransactionRowsMessage(rows, `Transactions matching: ${selectedNames.join(", ")}`),
+        })
+        setLookupState(null)
         setLoading(false)
         return
       }
@@ -811,26 +2109,195 @@ export function useAIChat({
       const receiptDraft = detectReceiptTransaction(content)
       if (receiptDraft) {
         setPendingDraft(receiptDraft)
-        addMessage({ role: "assistant", content: buildConfirmCard(receiptDraft) })
+        setGuidedStep("confirm")
+        addMessage({ role: "assistant", content: buildConfirmCard(receiptDraft, nextLanguageMode) })
         setLoading(false)
         return
       }
 
-      const detected = detectTransactionIntent(content)
-      if (detected) {
-        const missing = getMissingFields(detected)
-        setPendingDraft(detected)
-        addMessage({ role: "assistant", content: missing.length > 0 ? buildMissingFieldQuestion(missing, detected) : buildConfirmCard(detected) })
+      const lookupQuery = extractLookupQuery(content)
+      if (lookupQuery) {
+        const lookup = resolveTransactionLookup(lookupQuery, transactions)
+        if (lookup.kind === "resolved") {
+          addMessage({
+            role: "assistant",
+            content: buildTransactionRowsMessage(lookup.rows, `Transactions matching "${lookupQuery}"`),
+          })
+        } else if (lookup.kind === "disambiguate") {
+          setLookupState({ query: lookup.query, candidateNames: lookup.candidateNames })
+          addMessage({
+            role: "assistant",
+            content: buildLookupDisambiguationMessage(lookup.query, lookup.candidateNames, transactions),
+          })
+        } else {
+          if (lookup.suggestions.length > 0) {
+            setLookupState({ query: lookup.query, candidateNames: lookup.suggestions })
+          }
+          addMessage({
+            role: "assistant",
+            content: buildLookupNotFoundMessage(lookup.query, lookup.suggestions),
+          })
+        }
         setLoading(false)
         return
       }
 
-      // General question → Groq (Llama 3.1 — fast, free)
-      const text = await callGroq(apiKey, buildSystemPrompt(transactions, budgets), [...messages, userMsg])
-      addMessage({ role: "assistant", content: text })
+      if (BUDGET_INTENT_REGEX.test(trimmedContent)) {
+        const seedDraft = parseBudgetDraftFromMessage(trimmedContent)
+        startBudgetFlow(seedDraft)
+        setLoading(false)
+        return
+      }
 
+      const databaseAnswer = buildDatabaseAnswer(content, transactions, budgets)
+      if (databaseAnswer) {
+        addMessage({ role: "assistant", content: databaseAnswer })
+        setLoading(false)
+        return
+      }
+
+      if (isLikelyUnrelated(trimmedContent)) {
+  const redirect = getSoftRedirectMessage(trimmedContent, nextLanguageMode)
+  if (redirect) {
+    addMessage({ role: "assistant", content: redirect })
+    setLoading(false)
+    return
+  }
+}
+
+// Only redirect explicitly off-topic things — let Groq handle everything else
+if (isLikelyUnrelated(trimmedContent)) {
+  addMessage({
+    role: "assistant",
+    content: localizeByMode(nextLanguageMode, {
+      english: "I'm FinEase AI — I can only help with your finances. Want to log a transaction or check your spending?",
+      hinglish: "Main FinEase AI hoon — sirf finance ke liye hoon. Transaction log karein ya spending check karein?",
+      hindi: "",
+    }),
+  })
+  setLoading(false)
+  return
+}
+
+      if (apiKey && nextAssistantMode === "expense_logging") {
+        const aiTx = (await parseTransaction(trimmedContent)) ?? {
+          transaction: trimmedContent,
+          amount: null,
+          category: "Other",
+          type: "Debit" as const,
+          method: null,
+          date: format(new Date(), "yyyy-MM-dd"),
+          confidence: 0.35,
+          reasoning: "Used best-effort fallback from raw text.",
+        }
+
+        if (shouldTreatAsTransactionInput(trimmedContent, aiTx.confidence, aiTx.amount)) {
+          const merchantInput = aiTx.transaction || trimmedContent
+          const merchant = await resolveMerchantPipeline(
+            apiKey,
+            merchantInput,
+            trimmedContent,
+            aiTx.confidence < 0.4 ? "force-web" : "auto"
+          )
+
+          const category = aiTx.category !== "Other" ? safeCategory(aiTx.category) : safeCategory(merchant.category)
+          const type = category === "Income" ? "Credit" : (aiTx.type ?? "Debit")
+          const draft: Partial<TransactionDraft> = {
+            transaction: merchant.normalizedName,
+            category,
+            type,
+            date: aiTx.date ?? format(new Date(), "yyyy-MM-dd"),
+            status: "Completed",
+            merchantRawInput: merchantInput,
+            merchantType: merchant.merchantType,
+            merchantTags: merchant.tags,
+            merchantConfidence: merchant.confidence,
+            ...(typeof aiTx.amount === "number" ? { amount: aiTx.amount } : {}),
+            ...(isValidMethod(aiTx.method) ? { method: aiTx.method } : {}),
+          }
+
+          setPendingDraft(draft)
+          setAssistantMode("expense_logging")
+          const missing = getMissingFields(draft)
+          const mergedConfidence = Math.max(aiTx.confidence, merchant.confidence)
+
+          if (mergedConfidence >= 0.4 && mergedConfidence < 0.7) {
+            setGuidedStep("amount")
+            addMessage({
+              role: "assistant",
+              content: localizeByMode(nextLanguageMode, {
+                english: `I parsed this as "${merchant.normalizedName}". If correct, tell me the amount.`,
+                hinglish: `Mujhe ye "${merchant.normalizedName}" lag raha hai. Sahi hai toh amount bata do.`,
+                hindi: "",
+              }),
+            })
+            setLoading(false)
+            return
+          }
+
+          if (mergedConfidence < 0.4) {
+            setGuidedStep("amount")
+            addMessage({
+              role: "assistant",
+              content: localizeByMode(nextLanguageMode, {
+                english: `Best guess is "${merchant.normalizedName}". Correct the merchant name if needed, or share the amount.`,
+                hinglish: `Best guess "${merchant.normalizedName}" hai. Name galat ho toh sahi naam likho, warna amount bata do.`,
+                hindi: "",
+              }),
+            })
+            setLoading(false)
+            return
+          }
+
+          if (missing.length > 0) {
+            const first = missing[0]
+            if (first === "amount") setGuidedStep("amount")
+            else if (first === "method") setGuidedStep("method")
+            else if (first === "category") setGuidedStep("category")
+            else setGuidedStep("confirm")
+            addMessage({ role: "assistant", content: buildMissingFieldQuestion(missing, draft) })
+          } else {
+            setGuidedStep("confirm")
+            addMessage({ role: "assistant", content: buildConfirmCard(draft, nextLanguageMode) })
+          }
+
+          setLoading(false)
+          return
+        }
+      }
+
+      if (!apiKey) {
+        addMessage({
+          role: "assistant",
+          content: localizeByMode(nextLanguageMode, {
+            english: "AI is not configured yet. Add VITE_GROQ_API_KEY in .env.",
+            hinglish: "AI abhi configured nahi hai. .env me VITE_GROQ_API_KEY add karo.",
+            hindi: "",
+          }),
+        })
+        setLoading(false)
+        return
+      }
+
+      const text = await callGroq(
+  apiKey,
+  buildSystemPrompt(transactions, budgets, nextLanguageMode),
+  [...messages, userMsg]
+)
+
+// Safety net: if Groq answered with code or off-topic content anyway, intercept it
+const looksOffTopic = /```[\s\S]{40,}```|#include\s|def \w+\(|function \w+\(|import [a-z]|\bclass \w+/.test(text)
+const safeText = looksOffTopic
+  ? localizeByMode(nextLanguageMode, {
+      english: "I'm FinEase AI — I'm here to help with your finances only. Want to log a transaction, check your budget, or review your spending?",
+      hinglish: "Main FinEase AI hoon — sirf finance ke liye hoon. Transaction log karein, budget check karein, ya spending review karein?",
+      hindi: "",
+    })
+  : text
+
+addMessage({ role: "assistant", content: safeText })
     } catch (err) {
-      addMessage({ role: "assistant", content: `⚠️ ${err instanceof Error ? err.message : "Something went wrong."}` })
+      addMessage({ role: "assistant", content: `Error: ${err instanceof Error ? err.message : "Something went wrong."}` })
     } finally {
       setLoading(false)
     }
@@ -841,7 +2308,12 @@ export function useAIChat({
     setPendingDraft(null)
     setGuidedStep("idle")
     setBulkState(null)
+    setLookupState(null)
+    setBudgetDraft(null)
+    setBudgetStep("idle")
+    setLanguageMode(null)
+    setAssistantMode("conversation")
   }
 
-  return { loading, sendMessage, clearChat, startGuidedFlow, cancelGuidedFlow }
+  return { loading, sendMessage, clearChat, startGuidedFlow, startBudgetFlow, cancelGuidedFlow }
 }

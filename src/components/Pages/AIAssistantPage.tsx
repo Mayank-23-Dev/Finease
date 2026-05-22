@@ -15,7 +15,7 @@ import { Bot } from "lucide-react"
 
 export default function AIAssistantPage() {
   const { transactions, addTransaction } = useTransactions()
-  const { budgets } = useBudgets()
+  const { budgets, addBudget } = useBudgets()
   const { user } = useAuth()
   const location = useLocation()
   // Ref guard so the seed fires exactly once even in React StrictMode double-invoke
@@ -25,18 +25,25 @@ export default function AIAssistantPage() {
     messages, setMessages,
     pendingDraft, setPendingDraft,
     guidedStep, setGuidedStep,
+    languageMode, setLanguageMode,
+    assistantMode, setAssistantMode,
   } = useChatStore()
 
-  const { loading, sendMessage, clearChat, startGuidedFlow, cancelGuidedFlow } = useAIChat({
+  const { loading, sendMessage, clearChat, startGuidedFlow, startBudgetFlow, cancelGuidedFlow } = useAIChat({
     transactions,
     budgets,
     onAddTransaction: addTransaction,
+    onAddBudget: addBudget,
     messages,
     setMessages,
     pendingDraft: pendingDraft as never,
     setPendingDraft: setPendingDraft as never,
     guidedStep,
     setGuidedStep,
+    languageMode,
+    setLanguageMode,
+    assistantMode,
+    setAssistantMode,
   })
 
   // Send bulk-import seed message exactly once when navigated here from the dialog.
@@ -115,6 +122,7 @@ export default function AIAssistantPage() {
               loading={loading}
               guidedStep={guidedStep}
               onStartGuided={startGuidedFlow}
+              onStartBudgetGuided={() => startBudgetFlow()}
               onCancelGuided={cancelGuidedFlow}
             />
           </div>

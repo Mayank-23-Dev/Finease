@@ -4,6 +4,7 @@ import dotenv from "dotenv"
 import { getAuthUrl, handleCallback } from "./gmail"
 import { startCron } from "./cron"
 import stockRouter from "./stock"
+import merchantRouter from "./merchant"
 
 dotenv.config()
 
@@ -13,6 +14,7 @@ const PORT = process.env.PORT || 3001
 app.use(cors({ origin: "*" }))
 app.use(express.json())
 app.use("/stock", stockRouter)
+app.use("/merchant", merchantRouter)
 
 // ── Gmail OAuth routes ────────────────────────────────────────
 app.get("/auth/gmail", (req, res) => {

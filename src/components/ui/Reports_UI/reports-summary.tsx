@@ -2,6 +2,7 @@
 "use client"
 
 import type { Transaction } from "@/components/hooks/use-transactions"
+import type { FinancialMetrics } from "@/lib/financial-metrics"
 import { TrendingUp, TrendingDown } from "lucide-react"
 import { LineChart, Line, ResponsiveContainer } from "recharts"
 
@@ -17,31 +18,38 @@ const pct = (current: number, previous: number) => {
   return ((current - previous) / previous) * 100
 }
 
-export function ReportsSummary({ transactions }: { transactions: Transaction[] }) {
-
+export function ReportsSummary({
+  transactions,
+  metrics,
+}: {
+  transactions: Transaction[]
+  metrics: FinancialMetrics
+}) {
   const incomeTx = transactions.filter((t) => t.type === "Credit")
   const expenseTx = transactions.filter((t) => t.type === "Debit")
 
-  const income = incomeTx.reduce((s, t) => s + t.amount, 0)
-  const expense = expenseTx.reduce((s, t) => s + t.amount, 0)
-
-  const net = income - expense
+  const income = metrics.totalIncome
+  const expense = metrics.totalExpense
+  const net = metrics.savings
 
   const count = transactions.length
   const avgTx = count > 0 ? expense / count : 0
 
-  const prevIncome = income * 0.85
-  const prevExpense = expense * 0.9
-  const prevNet = prevIncome - prevExpense
+  const latestTrend = metrics.monthlyTrends[metrics.monthlyTrends.length - 1]
+  const previousTrend = metrics.monthlyTrends[metrics.monthlyTrends.length - 2]
 
-  const incomeChange = pct(income, prevIncome)
-  const expenseChange = pct(expense, prevExpense)
-  const netChange = pct(net, prevNet)
+  const prevIncome = previousTrend?.income ?? 0
+  const prevExpense = previousTrend?.expense ?? 0
+  const prevNet = previousTrend?.savings ?? 0
+
+  const incomeChange = pct(latestTrend?.income ?? income, prevIncome)
+  const expenseChange = pct(latestTrend?.expense ?? expense, prevExpense)
+  const netChange = pct(latestTrend?.savings ?? net, prevNet)
 
   // trends
   const incomeTrend = incomeTx.slice(-6).map((t) => ({ v: t.amount }))
   const expenseTrend = expenseTx.slice(-6).map((t) => ({ v: t.amount }))
-  const allTrend = transactions.slice(-6).map((t) => ({ v: t.amount }))
+  const allTrend = metrics.monthlyTrends.slice(-6).map((trend) => ({ v: trend.savings }))
 
   // values for statistics
   const incomeValues = incomeTx.map((t) => t.amount)
@@ -118,7 +126,7 @@ function SummaryCard({
       : 0
 
   return (
-    <div className="group rounded-xl border border-white/10 bg-[#0f0f0f] p-3 flex flex-col gap-2 min-h-[160px] transition-all hover:border-white/20 hover:bg-[#111111]">
+    <div className="group rounded-xl border border-[rgba(255,255,255,0.06)] bg-[var(--surface-card)] p-3 flex flex-col gap-2 min-h-[160px] transition-all hover:border-white/20 hover:bg-[#1d1d1d]">
 
       <p className="text-xs text-muted-foreground">
         {label}
@@ -145,7 +153,7 @@ function SummaryCard({
         {/* sparkline */}
         <div className="absolute inset-0 transition-opacity duration-200 group-hover:opacity-0">
           <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={trend}>
+            <LineChart data={trend} style={{ backgroundColor: "transparent" }}>
               <Line
                 type="monotone"
                 dataKey="v"

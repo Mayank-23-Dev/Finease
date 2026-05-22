@@ -16,6 +16,7 @@ interface Props {
   loading:        boolean
   guidedStep:     GuidedStep
   onStartGuided:  () => void
+  onStartBudgetGuided?: () => void
   onCancelGuided: () => void
 }
 
@@ -47,7 +48,7 @@ type ScanState =
   | { status: "scanning"; current: number; total: number }
   | { status: "error";    message: string }
 
-export function ChatInput({ onSend, loading, guidedStep, onStartGuided, onCancelGuided }: Props) {
+export function ChatInput({ onSend, loading, guidedStep, onStartGuided, onStartBudgetGuided, onCancelGuided }: Props) {
   const [value,      setValue]      = React.useState("")
   const [focused,    setFocused]    = React.useState(false)
   const [popOpen,    setPopOpen]    = React.useState(false)
@@ -176,7 +177,8 @@ export function ChatInput({ onSend, loading, guidedStep, onStartGuided, onCancel
     if (action === "guided") {
       onStartGuided()
     } else if (action === "budget") {
-      onSend("Help me set a budget for a category")
+      if (onStartBudgetGuided) onStartBudgetGuided()
+      else onSend("Help me set a budget for a category")
     } else if (action === "receipt") {
       // Opens camera directly via capture="environment"
       cameraInputRef.current?.click()

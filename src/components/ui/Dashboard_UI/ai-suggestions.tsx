@@ -6,17 +6,20 @@ import { IconChevronLeft, IconChevronRight, IconAlertTriangle, IconRefresh } fro
 import { useAISuggestions } from "@/components/hooks/use-ai-suggestions"
 import type { Transaction } from "@/components/hooks/use-transactions"
 import type { Budget } from "@/components/hooks/use-budgets"
+import type { FinancialMetrics } from "@/lib/financial-metrics"   // ← new
 
 interface Props {
   transactions: Transaction[]
   budgets:      Budget[]
+  metrics:      FinancialMetrics   // ← new
   dataLoading:  boolean
 }
 
 const SLIDE_INTERVAL = 4000
 
-export function AISuggestions({ transactions, budgets, dataLoading }: Props) {
-  const { suggestions, loading, refresh } = useAISuggestions(transactions, budgets, dataLoading)
+export function AISuggestions({ transactions, budgets, metrics, dataLoading }: Props) {
+  // metrics now forwarded into the hook  ← only logic change
+  const { suggestions, loading, refresh } = useAISuggestions(transactions, budgets, metrics, dataLoading)
   const [current, setCurrent] = useState(0)
   const [paused,  setPaused]  = useState(false)
   const [visible, setVisible] = useState(true)

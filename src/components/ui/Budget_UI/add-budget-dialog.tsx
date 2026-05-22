@@ -21,11 +21,11 @@ const BASE_CATEGORIES = [
 ]
 
 const DURATIONS = [
-  { value: "monthly",   label: "Monthly"  },
-  { value: "3months",   label: "3 Months" },
-  { value: "6months",   label: "6 Months" },
-  { value: "12months",  label: "12 Months (1 Year)" },
-  { value: "timeless",  label: "Timeless" },
+  { value: "monthly",  label: "Monthly"            },
+  { value: "3months",  label: "3 Months"           },
+  { value: "6months",  label: "6 Months"           },
+  { value: "yearly",   label: "Yearly"             },
+  { value: "timeless", label: "Timeless"           },
 ]
 
 interface Props {

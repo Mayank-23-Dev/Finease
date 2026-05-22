@@ -26,7 +26,7 @@ const CustomTooltip = ({ active, payload, label }: any) => {
   return (
     <div
       style={{
-        background: "#0f0f0f",
+        background: "var(--surface-card)",
         border: "1px solid rgba(255,255,255,0.08)",
         borderRadius: 12,
         padding: "12px 16px",
@@ -123,14 +123,14 @@ export function CategoryChart({
 
   if (data.length === 0) {
     return (
-      <div className="rounded-xl border border-white/10 bg-[#0f0f0f] p-6 flex items-center justify-center h-64 text-sm text-muted-foreground">
+      <div className="rounded-xl border border-[rgba(255,255,255,0.06)] bg-[var(--surface-card)] p-6 flex items-center justify-center h-64 text-sm text-muted-foreground">
         No expense data for this month
       </div>
     )
   }
 
   return (
-    <div className="rounded-xl border border-white/10 bg-[#0f0f0f] p-4 flex flex-col gap-3">
+    <div className="rounded-xl border border-[rgba(255,255,255,0.06)] bg-[var(--surface-card)] p-4 flex flex-col gap-3">
       <p className="text-sm font-semibold text-[#979797]">
         Expenses by Category
       </p>
@@ -141,6 +141,7 @@ export function CategoryChart({
           layout="vertical"
           margin={{ top: 10, right: 20, left: 20, bottom: 0 }}
           barCategoryGap={20}
+          style={{ backgroundColor: "transparent" }}
         >
 
           {/* Gradient */}

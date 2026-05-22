@@ -7,14 +7,15 @@ import {
     markAllRead as _markAllRead,
     deleteNotification as _delete,
     subscribeToNotifications,
-    generateAIInsight,
 } from '@/lib/notifications';
 import type { Notification } from '@/types/notifications';
-import { supabase } from '@/lib/supabase';
+import { getScopedSupabase, supabase } from '@/lib/supabase';
 
 export function useNotifications(firebase_uid: string | null) {
     const deleteAll = useCallback(async () => {
+        if (!firebase_uid) return;
         setNotifications([]);
+        await getScopedSupabase(firebase_uid, { force: true });
         await supabase
             .from('notifications')
             .delete()
@@ -26,7 +27,11 @@ export function useNotifications(firebase_uid: string | null) {
     const channelRef = useRef<ReturnType<typeof subscribeToNotifications> | null>(null);
 
     const load = useCallback(async () => {
-        if (!firebase_uid) return;
+        if (!firebase_uid) {
+            setNotifications([]);
+            setLoading(false);
+            return;
+        }
         setLoading(true);
         try {
             const data = await getNotifications(firebase_uid);
@@ -51,8 +56,9 @@ export function useNotifications(firebase_uid: string | null) {
     }, [firebase_uid, load]);
 
     const markAsRead = async (id: string) => {
+        if (!firebase_uid) return;
         setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
-        await _markAsRead(id);
+        await _markAsRead(id, firebase_uid);
     };
 
     const markAllRead = async () => {
@@ -62,8 +68,9 @@ export function useNotifications(firebase_uid: string | null) {
     };
 
     const deleteNotif = async (id: string) => {
+        if (!firebase_uid) return;
         setNotifications((prev) => prev.filter((n) => n.id !== id));
-        await _delete(id);
+        await _delete(id, firebase_uid);
     };
 
     const unreadCount = notifications.filter((n) => !n.read).length;

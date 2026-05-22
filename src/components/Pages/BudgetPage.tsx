@@ -8,18 +8,23 @@ import { AddBudgetDialog } from "@/components/ui/Budget_UI/add-budget-dialog"
 import { MonthPicker } from "@/components/ui/Reports_UI/month-picker"
 
 export default function BudgetPage() {
-  const {budgets, totalCap, setMonthlyTotalCap} = useBudgets()
-  const { loading,
-    addBudget, updateBudget, deleteBudget,
-    selectedMonth, setSelectedMonth,
-  } = useBudgets()
+  const {
+    budgets,
+    totalCap,
+    setMonthlyTotalCap,
+    loading,
+    addBudget,
+    updateBudget,
+    deleteBudget,
+    selectedMonth,
+    setSelectedMonth,
+  } = useBudgets()  // ✅ single call
 
   const existingCategories = budgets.map((b) => b.category)
 
   return (
     <div className="@container/main flex flex-1 flex-col gap-2">
       <div className="flex flex-col gap-4 py-4 md:gap-6 md:py-6">
-
         <div className="flex items-center justify-between px-4 lg:px-6">
           <div>
             <h1 className="text-2xl font-semibold tracking-tight">Budget</h1>
@@ -41,7 +46,6 @@ export default function BudgetPage() {
           </div>
         ) : (
           <>
-
             <BudgetOverview
               budgets={budgets}
               totalCap={totalCap}
@@ -49,13 +53,14 @@ export default function BudgetPage() {
             />
             <BudgetList
               budgets={budgets}
+              selectedMonth={selectedMonth}        // ✅ required for duration guard
+              onAddTemplateBudget={addBudget}      // ✅ enables template buttons
               onEdit={updateBudget}
               onDelete={deleteBudget}
               existingCategories={existingCategories}
             />
           </>
         )}
-
       </div>
     </div>
   )

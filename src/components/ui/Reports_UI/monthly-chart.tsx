@@ -2,6 +2,7 @@
 "use client"
 
 import type { Transaction } from "@/components/hooks/use-transactions"
+import type { MonthlyTrend } from "@/lib/financial-metrics"
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid,
   Tooltip, Legend, ResponsiveContainer,
@@ -9,21 +10,34 @@ import {
 
 const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
-export function MonthlyChart({ transactions }: { transactions: Transaction[] }) {
-  // Build 12-month map
-  const map: Record<string, { month: string; income: number; expense: number }> = {}
+export function MonthlyChart({
+  transactions,
+  monthlyTrends,
+}: {
+  transactions: Transaction[]
+  monthlyTrends?: MonthlyTrend[]
+}) {
+  const fallbackMap: Record<string, { month: string; income: number; expense: number }> = {}
 
   transactions.forEach((t) => {
     const d = new Date(t.date)
     const key = MONTH_NAMES[d.getMonth()]
-    if (!map[key]) map[key] = { month: key, income: 0, expense: 0 }
-    if (t.type === "Credit") map[key].income += t.amount
-    else map[key].expense += t.amount
+    if (!fallbackMap[key]) fallbackMap[key] = { month: key, income: 0, expense: 0 }
+    if (t.type === "Credit") fallbackMap[key].income += t.amount
+    else fallbackMap[key].expense += t.amount
   })
 
-  const data = MONTH_NAMES
-    .filter((m) => map[m])
-    .map((m) => map[m])
+  const fallbackData = MONTH_NAMES
+    .filter((m) => fallbackMap[m])
+    .map((m) => fallbackMap[m])
+
+  const data = monthlyTrends && monthlyTrends.length > 0
+    ? monthlyTrends.map((trend) => ({
+      month: trend.monthLabel,
+      income: trend.income,
+      expense: trend.expense,
+    }))
+    : fallbackData
 
   if (data.length === 0) {
     return (
@@ -41,7 +55,7 @@ export function MonthlyChart({ transactions }: { transactions: Transaction[] }) 
     return (
       <div
         style={{
-          background: "#0f0f0f",
+          background: "var(--surface-card)",
           border: "1px solid rgba(255,255,255,0.08)",
           borderRadius: 10,
           padding: "10px 14px",
@@ -64,10 +78,10 @@ export function MonthlyChart({ transactions }: { transactions: Transaction[] }) 
     )
   }
   return (
-    <div className="rounded-xl border border-white/10 bg-[#0f0f0f] p-5">
+    <div className="rounded-xl border border-[rgba(255,255,255,0.06)] bg-[var(--surface-card)] p-5">
       <p className="font-semibold text-sm text-[#979797] mb-3">Monthly Overview</p>
       <ResponsiveContainer width="100%" height={240}>
-        <BarChart data={data} barGap={4} barCategoryGap="30%">
+        <BarChart data={data} barGap={4} barCategoryGap="30%" style={{ backgroundColor: "transparent" }}>
 
           <defs>
             <linearGradient id="incomeGradient" x1="0" y1="0" x2="0" y2="1">

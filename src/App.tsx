@@ -30,70 +30,74 @@ import Blog from "@/components/ui/Footer_pages/Blog";
 import Changelog from "@/components/ui/Footer_pages/changelog";
 import Brand from "@/components/ui/Footer_pages/brand";
 import Help from "@/components/ui/Footer_pages/help";
-
+import { AuthProvider } from "@/context/AuthContext";
+import { FinancialProvider } from "@/context/FinancialContext";
 
 export default function App() {
   return (
-    <div className="relative min-h-screen w-full bg-background text-foreground">
+    <AuthProvider>
+      <div className="relative min-h-screen w-full bg-background text-foreground">
 
-      {/* Background */}
-      <div className="fixed inset-0 z-0">
-        <Particles
-          quantity={100}
-          ease={80}
-          staticity={60}
-          size={0.5}
-          color="#ffffff"
-        />
+        {/* Background */}
+        <div className="fixed inset-0 z-0">
+          <Particles
+            quantity={100}
+            ease={80}
+            staticity={60}
+            size={0.5}
+            color="#ffffff"
+          />
+        </div>
+
+        <div>
+          <Routes>
+
+            <Route path="/" element={<Landing />} />
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/signup" element={<AuthPage />} />
+            <Route path="/verify" element={<VerifyEmail />} />
+
+            <Route
+              path="/dashboard"
+              element={
+                <ProtectedRoute>
+                  <FinancialProvider>
+                    <ChatStoreProvider>
+                      <DashboardPage />
+                    </ChatStoreProvider>
+                  </FinancialProvider>
+                </ProtectedRoute>
+              }
+            >
+              <Route index               element={<DashboardHome />}     />
+              <Route path="transactions" element={<TransactionsPage />}  />
+              <Route path="budget"       element={<BudgetPage />}        />
+              <Route path="reports"      element={<ReportsPage />}       />
+              <Route path="ai-assistant" element={<AIAssistantPage />}   />
+              <Route path="settings"     element={<SettingsPage />}      />
+              <Route path="autopay"      element={<RecurringPage />}     />
+              <Route path="finvault"     element={<SavingsPage />}       />
+              <Route path="notifications" element={<NotificationsPage />} />
+            </Route>
+
+            <Route path="*"             element={<NotFound />} />
+            <Route path="/soon"         element={<ComingSoon />} />
+            <Route path="/features"     element={<Features />} />
+            <Route path="/pricing"      element={<Pricing />} />
+            <Route path="/testimonials" element={<Testimonials />} />
+            <Route path="/integration"  element={<Integration />} />
+            <Route path="/faqs"         element={<FAQsPage />} />
+            <Route path="/about"        element={<AboutUs />} />
+            <Route path="/privacy"      element={<PrivacyPolicy />} />
+            <Route path="/terms"        element={<TermsAndServices />} />
+            <Route path="/blog"         element={<Blog />} />
+            <Route path="/changelog"    element={<Changelog />} />
+            <Route path="/brand"        element={<Brand />} />
+            <Route path="/help"         element={<Help />} />
+          </Routes>
+        </div>
+
       </div>
-
-      <div>
-        <Routes>
-
-          <Route path="/" element={<Landing />} />
-          <Route path="/login" element={<LoginPage />} />
-          <Route path="/signup" element={<AuthPage />} />
-          <Route path="/verify" element={<VerifyEmail />} />
-
-          {/* Dashboard Layout — wrapped in ChatStoreProvider so chat persists across all dashboard pages */}
-          <Route
-            path="/dashboard"
-            element={
-              <ProtectedRoute>
-                <ChatStoreProvider>
-                  <DashboardPage />
-                </ChatStoreProvider>
-              </ProtectedRoute>
-            }
-          >
-            <Route index               element={<DashboardHome />}     />
-            <Route path="transactions" element={<TransactionsPage />}  />
-            <Route path="budget"       element={<BudgetPage />}        />
-            <Route path="reports"      element={<ReportsPage />}       />
-            <Route path="ai-assistant" element={<AIAssistantPage />}   />
-            <Route path="settings"     element={<SettingsPage />}      />
-            <Route path="autopay"      element={<RecurringPage />}     />
-            <Route path="finvault"     element={<SavingsPage />}       />
-            <Route path="notifications" element={<NotificationsPage />} />
-          </Route>
-
-          <Route path="*"             element={<NotFound />} />
-          <Route path="/soon"         element={<ComingSoon />} />
-          <Route path="/features"     element={<Features />} />
-          <Route path="/pricing"      element={<Pricing />} />
-          <Route path="/testimonials" element={<Testimonials />} />
-          <Route path="/integration"  element={<Integration />} />
-          <Route path="/faqs"         element={<FAQsPage />} />
-          <Route path="/about"        element={<AboutUs />} />
-          <Route path="/privacy"      element={<PrivacyPolicy />} />
-          <Route path="/terms"        element={<TermsAndServices />} />
-          <Route path="/blog"         element={<Blog />} />
-          <Route path="/changelog"    element={<Changelog />} />
-          <Route path="/brand"        element={<Brand />} />
-          <Route path="/help"         element={<Help />} />
-        </Routes>
-      </div>
-
-    </div>
+    </AuthProvider>
   );
 }

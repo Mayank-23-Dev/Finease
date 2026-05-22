@@ -74,6 +74,7 @@ import {
 import { EditTransactionDialog }   from "@/components/ui/Transaction_UI/edit-transaction-dialog"
 import { DeleteTransactionDialog } from "@/components/ui/Transaction_UI/delete-transaction-dialog"
 import type { Transaction } from "@/components/hooks/use-transactions"
+import type { Budget } from "@/components/hooks/use-budgets"
 
 export const schema = z.object({
   id:          z.number(),
@@ -92,6 +93,7 @@ interface TableCallbacks {
   onEdit:            (id: number, updated: TransactionUpdate) => Promise<void>
   onDelete:          (id: number) => Promise<void>
   budgetCategories?: string[]
+  budgetRows?:       Budget[]
 }
 
 // ─── Drag handle ──────────────────────────────────────────────────────────────
@@ -113,12 +115,13 @@ function DragHandle({ id }: { id: number }) {
 
 // ─── Actions cell ─────────────────────────────────────────────────────────────
 function ActionsCell({
-  row, onEdit, onDelete, budgetCategories = [],
+  row, onEdit, onDelete, budgetCategories = [], budgetRows = [],
 }: {
   row:               Row<z.infer<typeof schema>>
   onEdit:            (id: number, updated: TransactionUpdate) => Promise<void>
   onDelete:          (id: number) => Promise<void>
   budgetCategories?: string[]
+  budgetRows?:       Budget[]
 }) {
   const [editOpen,   setEditOpen]   = React.useState(false)
   const [deleteOpen, setDeleteOpen] = React.useState(false)
@@ -157,6 +160,7 @@ function ActionsCell({
         onOpenChange={setEditOpen}
         onSave={onEdit}
         budgetCategories={budgetCategories}
+        budgetRows={budgetRows}
       />
 
       <DeleteTransactionDialog
@@ -248,6 +252,7 @@ function buildColumns(callbacks: TableCallbacks): ColumnDef<z.infer<typeof schem
           onEdit={callbacks.onEdit}
           onDelete={callbacks.onDelete}
           budgetCategories={callbacks.budgetCategories}
+          budgetRows={callbacks.budgetRows}
         />
       ),
     },
@@ -285,6 +290,7 @@ export function DataTable({
   onEdit,
   onDelete,
   budgetCategories = [],
+  budgetRows = [],
 }: {
   data:              z.infer<typeof schema>[]
   limit?:            number
@@ -293,6 +299,7 @@ export function DataTable({
   onEdit:            (id: number, updated: TransactionUpdate) => Promise<void>
   onDelete:          (id: number) => Promise<void>
   budgetCategories?: string[]
+  budgetRows?:       Budget[]
 }) {
   const [data, setData] = React.useState(() =>
     limit ? initialData.slice(0, limit) : initialData
@@ -321,8 +328,8 @@ export function DataTable({
   )
 
   const columns = React.useMemo(
-    () => buildColumns({ onEdit, onDelete, budgetCategories }),
-    [onEdit, onDelete, budgetCategories]
+    () => buildColumns({ onEdit, onDelete, budgetCategories, budgetRows }),
+    [onEdit, onDelete, budgetCategories, budgetRows]
   )
 
   const table = useReactTable({

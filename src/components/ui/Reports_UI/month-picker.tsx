@@ -44,7 +44,7 @@ export function MonthPicker({ value, onChange }: Props) {
       <PopoverTrigger asChild>
         <Button
           variant="outline"
-          className="h-9 px-4 rounded-full border-white/10 bg-[#0f0f0f] hover:bg-white/5 flex items-center gap-2 text-sm"
+          className="h-9 px-4 rounded-full border-[rgba(255,255,255,0.06)] bg-[var(--surface-card)] hover:bg-white/5 flex items-center gap-2 text-sm"
         >
           <Calendar size={16} className="text-muted-foreground" />
           {label}

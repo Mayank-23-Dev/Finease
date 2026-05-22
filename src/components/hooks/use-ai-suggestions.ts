@@ -1,23 +1,19 @@
 import { useEffect, useRef, useState, useCallback } from "react"
 import type { Transaction } from "@/components/hooks/use-transactions"
 import type { Budget } from "@/components/hooks/use-budgets"
+import type { FinancialMetrics } from "@/lib/financial-metrics"
 
 const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 const GROQ_MODEL = "llama-3.1-8b-instant"
 const CACHE_KEY = "finease_ai_suggestions"
 
-// ─────────────────────────────────────────
-// HASH
-// ─────────────────────────────────────────
-function buildHash(transactions: Transaction[], budgets: Budget[], salt: number): string {
-  const t = transactions.map((t) => `${t.id}-${t.amount}-${t.type}-${t.category}`).join("|")
-  const b = budgets.map((b) => `${b.category}-${b.amount}-${b.spent}`).join("|")
-  return `${t}__${b}__${salt}`
+function buildHash(transactions: Transaction[], budgets: Budget[], metrics: FinancialMetrics, salt: number): string {
+  const tx = transactions.map((t) => `${t.id}-${t.amount}-${t.type}-${t.category}`).join("|")
+  const bg = budgets.map((b) => `${b.category}-${b.amount}-${b.spent}-${b.month}`).join("|")
+  const mx = `${metrics.totalIncome}-${metrics.totalExpense}-${metrics.savingsRate}-${metrics.currentMonth.monthKey}`
+  return `${tx}__${bg}__${mx}__${salt}`
 }
 
-// ─────────────────────────────────────────
-// CACHE
-// ─────────────────────────────────────────
 function getCache(hash: string): string[] | null {
   try {
     const raw = localStorage.getItem(CACHE_KEY)
@@ -32,120 +28,77 @@ function getCache(hash: string): string[] | null {
 function setCache(hash: string, suggestions: string[]) {
   try {
     localStorage.setItem(CACHE_KEY, JSON.stringify({ hash, suggestions }))
-  } catch {}
+  } catch {
+    // ignore cache errors
+  }
 }
 
-// ─────────────────────────────────────────
-// AI LOGIC
-// ─────────────────────────────────────────
-async function fetchFromGroq(transactions: Transaction[], budgets: Budget[]): Promise<string[]> {
+function normalizeSuggestionText(text: string, canonicalSavingsRate: number): string {
+  return text
+    .replace(/^\s*[-*]\s*/g, "")
+    .replace(/^\s*\d+[.)]\s*/g, "")
+    .replace(/\bsavings rate of \d{1,3}%/gi, `savings rate of ${canonicalSavingsRate}%`)
+    .replace(/\b\d{1,3}%\s+savings rate\b/gi, `${canonicalSavingsRate}% savings rate`)
+    .replace(/\bsavings (?:are|is|at)\s+\d{1,3}%/gi, `savings are at ${canonicalSavingsRate}%`)
+    .replace(/\b\d{1,3}%\s*saved\b/gi, `${canonicalSavingsRate}% saved`)
+    .replace(/\b\d{1,3}%\s+savings\b/gi, `${canonicalSavingsRate}% savings`)
+    .trim()
+}
+
+async function fetchFromGroq(
+  transactions: Transaction[],
+  budgets: Budget[],
+  metrics: FinancialMetrics
+): Promise<string[]> {
   const apiKey = import.meta.env.VITE_GROQ_API_KEY as string
   if (!apiKey) return []
 
-  // ✅ FIXED DATE FILTER
-  const now = new Date()
-  const thisMonthTx = transactions.filter((t) => {
-    const d = new Date(t.date)
-    return (
-      d.getFullYear() === now.getFullYear() &&
-      d.getMonth() === now.getMonth()
-    )
-  })
-
-  // ── Calculations
-  const totalIncome = transactions.filter(t => t.type === "Credit").reduce((s,t)=>s+t.amount,0)
-  const totalExpense = transactions.filter(t => t.type === "Debit").reduce((s,t)=>s+t.amount,0)
-
-  const monthIncome = thisMonthTx.filter(t => t.type === "Credit").reduce((s,t)=>s+t.amount,0)
-  const monthExpense = thisMonthTx.filter(t => t.type === "Debit").reduce((s,t)=>s+t.amount,0)
-
-  const balance = totalIncome - totalExpense
-  const monthlySaved = monthIncome - monthExpense
-  const savingsRate = monthIncome > 0 ? Math.round((monthlySaved / monthIncome) * 100) : 0
-
-  // ── Category Analysis
-  const catMap: Record<string, number> = {}
-  thisMonthTx.forEach((t) => {
-    if (t.type !== "Debit") return
-    catMap[t.category] = (catMap[t.category] || 0) + t.amount
-  })
-
-  const topCategories = Object.entries(catMap)
-    .sort((a, b) => b[1] - a[1])
+  const topCategories = metrics.budgetUtilization.byCategory
+    .filter((row) => row.spent > 0)
     .slice(0, 5)
-    .map(([c, a]) => `${c}: ₹${a.toLocaleString("en-IN")}`)
+    .map((row) => `${row.category}: Rs.${row.spent.toLocaleString("en-IN")}`)
     .join(", ") || "No expenses this month"
 
-  // ── Budget Analysis
-  const budgetInsights = budgets.map((b) => {
-    const pct = b.amount > 0 ? Math.round((b.spent / b.amount) * 100) : 0
-    const unused = b.amount - b.spent
+  const budgetInsights = metrics.budgetUtilization.byCategory.length > 0
+    ? metrics.budgetUtilization.byCategory
+      .map((row) => {
+        if (row.budget <= 0) {
+          return `${row.category}: spent Rs.${row.spent.toLocaleString("en-IN")} (no budget set)`
+        }
+        return `${row.category}: Rs.${row.spent.toLocaleString("en-IN")} / Rs.${row.budget.toLocaleString("en-IN")} (${row.utilizationRate}%)`
+      })
+      .join("\n")
+    : "No budgets set for current month"
 
-    let insight = `${b.category}: ₹${b.spent} / ₹${b.amount} (${pct}%)`
+  const prompt = `You are FinEase AI, a practical Indian finance companion.
 
-    if (b.spent > b.amount) insight += ` — OVER by ₹${b.spent - b.amount}`
-    else if (pct < 20) insight += ` — reduce by ₹${unused}`
-    else if (pct >= 80) insight += ` — near limit`
-    else insight += ` — on track`
+Use ONLY the exact numbers provided below. Do not invent percentages or totals.
+If you mention savings rate, you MUST use the canonical savings rate exactly as given.
 
-    return insight
-  }).join("\n")
-
-  const investable = Math.max(0, Math.round(monthlySaved * 0.5))
-  const emergencyFund = monthExpense * 6
-
-  // ── PROMPT
-  const prompt = `
-You are a friendly personal finance assistant for an Indian user.
-
-TONE:
-- Casual
-- Helpful
-- Slightly conversational (like a smart friend)
-
-DATA:
-Balance ₹${balance}
-Income ₹${monthIncome}
-Expense ₹${monthExpense}
-Savings ₹${monthlySaved} (${savingsRate}%)
-Top categories: ${topCategories}
+Financial Metrics:
+- Canonical Savings Rate: ${metrics.savingsRate}%
+- Total Income: Rs.${metrics.totalIncome.toLocaleString("en-IN")}
+- Total Expense: Rs.${metrics.totalExpense.toLocaleString("en-IN")}
+- Total Savings: Rs.${metrics.savings.toLocaleString("en-IN")}
+- Current Month Income (${metrics.currentMonth.monthKey}): Rs.${metrics.currentMonth.totalIncome.toLocaleString("en-IN")}
+- Current Month Expense (${metrics.currentMonth.monthKey}): Rs.${metrics.currentMonth.totalExpense.toLocaleString("en-IN")}
+- Current Month Savings: Rs.${metrics.currentMonth.savings.toLocaleString("en-IN")}
+- Current Month Savings Rate: ${metrics.currentMonth.savingsRate}%
+- Budget Utilization: ${metrics.budgetUtilization.utilizationRate}%
+- Top Categories: ${topCategories}
 
 Budgets:
 ${budgetInsights}
 
-TASK:
-Write 6 personalized financial suggestions.
+Task:
+Generate exactly 6 short, personalized suggestions.
 
-IMPORTANT RULES (VERY STRICT):
-- Return EXACTLY 6 suggestions
-- Each suggestion must be SHORT (1–2 lines max)
-- DO NOT combine them into a paragraph
-- DO NOT use numbering (1,2,3...)
-- DO NOT use bullet points
-- EACH suggestion must be separated ONLY using "|"
-- NO extra text before or after
-
-OUTPUT FORMAT EXAMPLE (FOLLOW EXACTLY):
-
-Suggestion one here|
-Suggestion two here|
-Suggestion three here|
-Suggestion four here|
-Suggestion five here|
-Suggestion six here
-
-STYLE:
-- Use ₹ naturally
-- Be realistic
-- Use friendly tone (maybe, try, you could)
-- Avoid robotic words
-
-GOOD EXAMPLE:
-"You spent ₹1200 more on food — maybe try meal planning for a week to bring it down"
-
-BAD:
-"Here are your suggestions: 1. Reduce spending..."
-`
+Output Rules:
+- Return exactly 6 suggestions.
+- Each suggestion max 1 sentence.
+- Do not number.
+- Separate each suggestion with "|" only.
+- Return no extra wrapper text.`
 
   try {
     const res = await fetch(GROQ_API_URL, {
@@ -157,32 +110,33 @@ BAD:
       body: JSON.stringify({
         model: GROQ_MODEL,
         messages: [
-          { role: "system", content: "You are a financial advisor." },
+          { role: "system", content: "You are a personal finance assistant for Indian users." },
           { role: "user", content: prompt },
         ],
-        temperature: 0.6,
+        temperature: 0.4,
         max_tokens: 800,
       }),
     })
 
     if (!res.ok) return []
-
     const data = await res.json()
-    const text = data?.choices?.[0]?.message?.content ?? ""
+    const content = data?.choices?.[0]?.message?.content ?? ""
+    const suggestions = content
+      .split("|")
+      .map((line: string) => normalizeSuggestionText(line, metrics.savingsRate))
+      .filter(Boolean)
+      .slice(0, 6)
 
-    return text.split("|").map((s:string)=>s.trim()).filter(Boolean).slice(0,6)
-
+    return suggestions
   } catch {
     return []
   }
 }
 
-// ─────────────────────────────────────────
-// HOOK
-// ─────────────────────────────────────────
 export function useAISuggestions(
   transactions: Transaction[],
   budgets: Budget[],
+  metrics: FinancialMetrics,
   dataLoading: boolean
 ) {
   const [suggestions, setSuggestions] = useState<string[]>([])
@@ -196,18 +150,16 @@ export function useAISuggestions(
     localStorage.removeItem(CACHE_KEY)
     lastHashRef.current = ""
     fetchingRef.current = false
-    setRefreshCount(n => n + 1)
+    setRefreshCount((n) => n + 1)
   }, [])
 
-  // ✅ FIXED DEPENDENCY
   const txKey = JSON.stringify(transactions)
   const budgetKey = JSON.stringify(budgets)
 
   useEffect(() => {
     if (dataLoading) return
 
-    const hash = buildHash(transactions, budgets, refreshCount)
-
+    const hash = buildHash(transactions, budgets, metrics, refreshCount)
     if (hash === lastHashRef.current) return
     if (fetchingRef.current) return
 
@@ -222,7 +174,7 @@ export function useAISuggestions(
     fetchingRef.current = true
     setLoading(true)
 
-    fetchFromGroq(transactions, budgets).then((result) => {
+    fetchFromGroq(transactions, budgets, metrics).then((result) => {
       if (result.length > 0) {
         setCache(hash, result)
         setSuggestions(result)
@@ -230,8 +182,7 @@ export function useAISuggestions(
       setLoading(false)
       fetchingRef.current = false
     })
-
-  }, [dataLoading, txKey, budgetKey, refreshCount])
+  }, [dataLoading, txKey, budgetKey, metrics, refreshCount, transactions, budgets])
 
   return { suggestions, loading, refresh }
 }

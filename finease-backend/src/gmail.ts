@@ -9,6 +9,13 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_KEY!
 )
 
+type GmailTokenRow = {
+  firebase_uid: string
+  access_token: string | null
+  refresh_token: string | null
+  expiry_date: number | null
+}
+
 // ── OAuth2 client ─────────────────────────────────────────────
 export function getOAuthClient() {
   return new google.auth.OAuth2(
@@ -39,12 +46,10 @@ export async function handleCallback(code: string, firebaseUid: string) {
   let refreshToken = tokens.refresh_token
 
   if (!refreshToken) {
-    // Try to fetch existing refresh_token from DB
-    const { data: existing } = await supabase
-      .from("gmail_tokens")
-      .select("refresh_token")
-      .eq("firebase_uid", firebaseUid)
-      .maybeSingle()
+    const { data: existingRows, error: existingErr } = await supabase
+      .rpc("get_gmail_tokens_encrypted", { p_uid: firebaseUid })
+    if (existingErr) throw new Error(existingErr.message)
+    const existing = (existingRows?.[0] as GmailTokenRow | undefined) ?? null
 
     if (existing?.refresh_token) {
       // Reuse the old refresh_token
@@ -56,17 +61,12 @@ export async function handleCallback(code: string, firebaseUid: string) {
     }
   }
 
-  const { error } = await supabase
-    .from("gmail_tokens")
-    .upsert(
-      {
-        firebase_uid: firebaseUid,
-        access_token: tokens.access_token,
-        refresh_token: refreshToken,       // ✅ Always has a value now
-        expiry_date: tokens.expiry_date,
-      },
-      { onConflict: "firebase_uid" }
-    )
+  const { error } = await supabase.rpc("upsert_gmail_tokens_encrypted", {
+    p_uid: firebaseUid,
+    p_access_token: tokens.access_token ?? null,
+    p_refresh_token: refreshToken ?? null,
+    p_expiry_date: tokens.expiry_date ?? null,
+  })
 
   if (error) throw new Error(error.message)
   console.log(`Gmail connected for user ${firebaseUid} ✅`)
@@ -74,13 +74,12 @@ export async function handleCallback(code: string, firebaseUid: string) {
 
 // ── Get OAuth client for a specific user ─────────────────────
 export async function getClientForUser(firebaseUid: string) {
-  const { data, error } = await supabase
-    .from("gmail_tokens")
-    .select("*")
-    .eq("firebase_uid", firebaseUid)
-    .single()
+  const { data: rows, error } = await supabase
+    .rpc("get_gmail_tokens_encrypted", { p_uid: firebaseUid })
 
-  if (error || !data) throw new Error("No Gmail token found for user")
+  if (error) throw new Error(error.message)
+  const data = (rows?.[0] as GmailTokenRow | undefined) ?? null
+  if (!data) throw new Error("No Gmail token found for user")
 
   const oauth2Client = getOAuthClient()
   oauth2Client.setCredentials({
@@ -92,13 +91,12 @@ export async function getClientForUser(firebaseUid: string) {
   // Auto refresh token if expired
   oauth2Client.on("tokens", async (tokens) => {
     if (tokens.access_token) {
-      await supabase
-        .from("gmail_tokens")
-        .update({
-          access_token: tokens.access_token,
-          expiry_date: tokens.expiry_date,
-        })
-        .eq("firebase_uid", firebaseUid)
+      await supabase.rpc("upsert_gmail_tokens_encrypted", {
+        p_uid: firebaseUid,
+        p_access_token: tokens.access_token,
+        p_refresh_token: tokens.refresh_token ?? null,
+        p_expiry_date: tokens.expiry_date ?? null,
+      })
     }
   })
 

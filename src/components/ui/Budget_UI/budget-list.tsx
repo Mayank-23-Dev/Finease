@@ -1,4 +1,3 @@
-// src/components/ui/Budget_UI/budget-list.tsx
 "use client"
 
 import * as React from "react"
@@ -7,6 +6,7 @@ import { Button } from "@/components/ui/button"
 import type { Budget } from "@/components/hooks/use-budgets"
 import { EditBudgetDialog }   from "@/components/ui/Budget_UI/edit-budget-dialog"
 import { DeleteBudgetDialog } from "@/components/ui/Budget_UI/delete-budget-dialog"
+import { getProgressColor, isDurationGuardedBudget } from "@/lib/budget-utils"
 
 const CATEGORY_COLORS: Record<string, string> = {
   Food:          "bg-orange-500",
@@ -24,11 +24,37 @@ const DURATION_LABELS: Record<string, string> = {
   "3months":  "3 Months",
   "6months":  "6 Months",
   "12months": "12 Months",
+  yearly:    "Yearly",        // ← new from Codex
   timeless:  "Timeless",
 }
 
+const BUDGET_TEMPLATES = {
+  "Indian Household": [
+    { category: "Food",          amount: 12000, duration: "monthly" },
+    { category: "Utilities",     amount:  5000, duration: "monthly" },
+    { category: "Transport",     amount:  4000, duration: "monthly" },
+    { category: "Health",        amount:  3000, duration: "monthly" },
+    { category: "Entertainment", amount:  3000, duration: "monthly" },
+  ],
+  Student: [
+    { category: "Food",          amount:  5000, duration: "monthly" },
+    { category: "Transport",     amount:  1500, duration: "monthly" },
+    { category: "Subscription",  amount:   800, duration: "monthly" },
+    { category: "Entertainment", amount:  1200, duration: "monthly" },
+  ],
+  Freelancer: [
+    { category: "Utilities",    amount: 4000, duration: "monthly" },
+    { category: "Subscription", amount: 3000, duration: "monthly" },
+    { category: "Transport",    amount: 2500, duration: "monthly" },
+    { category: "Health",       amount: 2500, duration: "monthly" },
+    { category: "Other",        amount: 3000, duration: "monthly" },
+  ],
+} as const
+
 interface Props {
   budgets:             Budget[]
+  selectedMonth:       string
+  onAddTemplateBudget?: (b: { category: string; amount: number; duration: string }) => Promise<{ error?: string } | undefined>
   onDelete:            (id: string) => Promise<void>
   onEdit:              (id: string, updates: { category: string; amount: number; duration: string }) => Promise<{ error?: string } | undefined>
   existingCategories?: string[]
@@ -40,9 +66,10 @@ const fmt = (n: number) =>
   }).format(n)
 
 function BudgetRow({
-  b, onEdit, onDelete, existingCategories = [],
+  b, selectedMonth, onEdit, onDelete, existingCategories = [],
 }: {
   b:                   Budget
+  selectedMonth:       string
   onEdit:              Props["onEdit"]
   onDelete:            Props["onDelete"]
   existingCategories?: string[]
@@ -53,17 +80,15 @@ function BudgetRow({
   const pct       = b.amount > 0 ? Math.min((b.spent / b.amount) * 100, 100) : 0
   const isOver    = b.spent > b.amount
   const remaining = b.amount - b.spent
-  const barColor  = isOver
-    ? "bg-red-500"
-    : pct > 75
-      ? "bg-yellow-500"
-      : (CATEGORY_COLORS[b.category] ?? "bg-primary")
+  const barColor  = isOver ? "bg-red-500" : getProgressColor(pct)  // ← new helper
   const dotColor  = CATEGORY_COLORS[b.category] ?? "bg-gray-500"
   const duration  = b.duration ?? "monthly"
+  const guarded   = isDurationGuardedBudget(b, selectedMonth)       // ← new
 
   return (
     <>
-      <div className="rounded-lg border bg-card p-4 flex flex-col gap-3">
+      {/* Old card style, new guarded opacity */}
+      <div className={`rounded-lg border bg-card p-4 flex flex-col gap-3 ${guarded ? "opacity-45 saturate-0" : ""}`}>
         <div className="flex items-center justify-between">
 
           {/* Left: dot + name + badges */}
@@ -79,6 +104,13 @@ function BudgetRow({
             {isOver && (
               <span className="text-xs bg-red-500/15 text-red-400 px-1.5 py-0.5 rounded-full">
                 Over budget
+              </span>
+            )}
+
+            {/* New: duration guard badge */}
+            {guarded && (
+              <span className="text-xs bg-white/8 text-muted-foreground px-1.5 py-0.5 rounded-full">
+                Duration guard
               </span>
             )}
           </div>
@@ -112,7 +144,7 @@ function BudgetRow({
           </div>
         </div>
 
-        {/* Progress bar + define budget tooltip */}
+        {/* Progress bar */}
         <div className="flex flex-col gap-1">
           <div className="relative group/bar h-1.5 w-full rounded-full bg-muted overflow-visible cursor-default">
             <div
@@ -154,12 +186,55 @@ function BudgetRow({
   )
 }
 
-export function BudgetList({ budgets, onDelete, onEdit, existingCategories = [] }: Props) {
+export function BudgetList({
+  budgets, selectedMonth, onAddTemplateBudget, onDelete, onEdit, existingCategories = [],
+}: Props) {
+  const [templateLoading, setTemplateLoading] = React.useState<string | null>(null)
+  const [templateFeedback, setTemplateFeedback] = React.useState<string | null>(null)
+
+  const applyTemplate = async (templateName: keyof typeof BUDGET_TEMPLATES) => {
+    if (!onAddTemplateBudget) return
+    setTemplateLoading(templateName)
+    setTemplateFeedback(null)
+    const failed: string[] = []
+    try {
+      for (const row of BUDGET_TEMPLATES[templateName]) {
+        const result = await onAddTemplateBudget(row)
+        if (result?.error) failed.push(`${row.category}: ${result.error}`)
+      }
+      if (failed.length > 0) {
+        setTemplateFeedback(`Template failed for ${failed.length} item(s). ${failed[0]}`)
+      } else {
+        setTemplateFeedback(`Template "${templateName}" applied.`)
+      }
+    } finally {
+      setTemplateLoading(null)
+    }
+  }
+
   if (budgets.length === 0) {
     return (
       <div className="px-4 lg:px-6">
+        {/* Old dashed border style + new template buttons */}
         <div className="rounded-lg border border-dashed p-12 text-center text-muted-foreground text-sm">
-          No budgets set for this month. Add one to get started.
+          <p className="mb-4">No budgets set for this month. Start from a template.</p>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {(Object.keys(BUDGET_TEMPLATES) as Array<keyof typeof BUDGET_TEMPLATES>).map((template) => (
+              <Button
+                key={template}
+                variant="outline"
+                disabled={!onAddTemplateBudget || templateLoading !== null}
+                onClick={() => applyTemplate(template)}
+                className="justify-between"
+              >
+                <span>{template}</span>
+                {templateLoading === template ? "..." : "Use"}
+              </Button>
+            ))}
+          </div>
+          {templateFeedback && (
+            <p className="mt-3 text-xs text-muted-foreground">{templateFeedback}</p>
+          )}
         </div>
       </div>
     )
@@ -169,8 +244,11 @@ export function BudgetList({ budgets, onDelete, onEdit, existingCategories = [] 
     <div className="px-4 lg:px-6 flex flex-col gap-3">
       {budgets.map((b) => (
         <BudgetRow
-          key={b.id} b={b}
-          onEdit={onEdit} onDelete={onDelete}
+          key={b.id}
+          b={b}
+          selectedMonth={selectedMonth}
+          onEdit={onEdit}
+          onDelete={onDelete}
           existingCategories={existingCategories}
         />
       ))}

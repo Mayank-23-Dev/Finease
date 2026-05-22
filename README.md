@@ -117,6 +117,23 @@ Built with scalability and user experience in mind, the platform combines modern
 
 ---
 
+### Table: `merchant_memory`
+
+| Field | Type |
+|---|---|
+| id | uuid |
+| firebase_uid | text |
+| raw_input | text |
+| normalized_name | text |
+| merchant_type | text |
+| category | text |
+| tags | text[] |
+| confidence | numeric |
+| created_at | timestamptz |
+| updated_at | timestamptz |
+
+---
+
 ### Table: `notification_prefs`
 
 | Field | Type |
@@ -314,6 +331,7 @@ GOOGLE_CLIENT_SECRET=""
 
 # Backend URL
 VITE_BACKEND_URL=""
+VITE_MERCHANT_SEARCH_ENDPOINT=""
 ```
 
 ⚠️ Never commit your `.env` file publicly.
@@ -332,6 +350,9 @@ SUPABASE_URL=""
 SUPABASE_SERVICE_KEY=""
 
 GROQ_API_KEY=""
+TAVILY_API_KEY=""
+BRAVE_SEARCH_API_KEY=""
+PERPLEXITY_API_KEY=""
 
 PORT=3001
 

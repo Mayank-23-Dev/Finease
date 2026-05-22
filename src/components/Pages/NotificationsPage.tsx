@@ -7,7 +7,6 @@ import {
 } from 'lucide-react'
 import { useNotifications } from '@/components/hooks/use-notifications'
 import { useAuth } from '@/components/hooks/use-auth'
-import { AlertRulesPanel } from '@/components/ui/Notifications_UI/alert-rules-panel'
 import type { Notification } from '@/types/notifications'
 
 // ─── Type config ─────────────────────────────────────────────────────────────
@@ -56,8 +55,7 @@ export function NotificationsPage() {
   const { user } = useAuth()
   const firebase_uid = user?.uid ?? ''
 
-  const [filter, setFilter]     = useState<FilterValue>('all')
-  const [showRules, setShowRules] = useState(false)
+  const [filter, setFilter] = useState<FilterValue>('all')
 
   const {
     notifications, unreadCount, loading,
@@ -106,25 +104,14 @@ export function NotificationsPage() {
                 Clear all
               </button>
             )}
-            <button
-              onClick={() => setShowRules((v) => !v)}
-              className={`flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-lg border transition-colors ${
-                showRules
-                  ? 'bg-primary/10 text-primary border-primary/30'
-                  : 'border-border text-muted-foreground hover:text-foreground'
-              }`}
-            >
-              <Settings size={14} />
-              Alert Rules
-            </button>
           </div>
         </div>
 
         {/* ── Body ── */}
-        <div className={`grid gap-6 ${showRules ? 'grid-cols-1 xl:grid-cols-3' : 'grid-cols-1'}`}>
+        <div className="grid gap-6 grid-cols-1">
 
           {/* Left: list */}
-          <div className={`flex flex-col gap-3 ${showRules ? 'xl:col-span-2' : ''}`}>
+          <div className="flex flex-col gap-3">
 
             {/* Filter tabs */}
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -179,27 +166,6 @@ export function NotificationsPage() {
               </div>
             )}
           </div>
-
-          {/* Right: alert rules */}
-          {showRules && (
-            <div className="bg-card border border-border rounded-xl overflow-hidden self-start">
-              <div className="flex items-center justify-between px-5 py-4 border-b border-border">
-                <div>
-                  <p className="text-sm font-medium">Alert Rules</p>
-                  <p className="text-xs text-muted-foreground mt-0.5">Configure when to notify you</p>
-                </div>
-                <button
-                  onClick={() => setShowRules(false)}
-                  className="text-muted-foreground hover:text-foreground transition-colors p-1"
-                >
-                  <X size={14} />
-                </button>
-              </div>
-              <div className="p-5">
-                <AlertRulesPanel firebase_uid={firebase_uid} />
-              </div>
-            </div>
-          )}
 
         </div>
       </div>

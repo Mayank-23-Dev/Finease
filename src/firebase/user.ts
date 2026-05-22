@@ -2,10 +2,10 @@
 import { auth } from "./firebase"
 import { onAuthStateChanged } from "firebase/auth"
 import type { User } from "firebase/auth"
-import { supabase } from "@/lib/supabase"
+import { supabase, getScopedSupabase } from "@/lib/supabase"
 
 // ─────────────────────────────────────────────
-// Firebase helpers (unchanged)
+// Firebase helpers
 // ─────────────────────────────────────────────
 
 export const getCurrentUser = (): Promise<User | null> => {
@@ -23,8 +23,7 @@ export const getUserUID = async (): Promise<string | null> => {
 }
 
 // ─────────────────────────────────────────────
-// Supabase profile helpers (NEW)
-// Use these anywhere in your app to read/write profile data
+// Supabase profile helpers
 // ─────────────────────────────────────────────
 
 export type UserProfile = {
@@ -46,6 +45,9 @@ export const getUserProfile = async (): Promise<UserProfile | null> => {
   const uid = await getUserUID()
   if (!uid) return null
 
+  // ensure set_uid is called before the query
+  await getScopedSupabase(uid)
+
   const { data, error } = await supabase
     .from("user_profiles")
     .select("*")
@@ -65,6 +67,9 @@ export const updateUserProfile = async (
 ): Promise<UserProfile | null> => {
   const uid = await getUserUID()
   if (!uid) throw new Error("User not logged in")
+
+  // ensure set_uid is called before the query
+  await getScopedSupabase(uid)
 
   const { data, error } = await supabase
     .from("user_profiles")

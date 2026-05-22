@@ -3,23 +3,30 @@
 
 import * as React from "react"
 import { IconPencil, IconCheck, IconX } from "@tabler/icons-react"
+import { Card } from "@/components/ui/card"
+import { Badge } from "@/components/ui/badge"
+import { Input } from "@/components/ui/input"
+import { Button } from "@/components/ui/button"
+import { Separator } from "@/components/ui/separator"
 import type { Budget } from "@/components/hooks/use-budgets"
+import { calculateBudgetHealthScore, getProgressColor } from "@/lib/budget-utils"
 
 interface Props {
-  budgets:            Budget[]
-  totalCap:           number | null                                    // ← from useBudgets()
-  onSetTotalCap:      (cap: number | null) => Promise<{ error?: string } | void>  // ← from useBudgets()
+  budgets:       Budget[]
+  totalCap:      number | null
+  onSetTotalCap: (cap: number | null) => Promise<{ error?: string } | void>
 }
 
 export function BudgetOverview({ budgets, totalCap, onSetTotalCap }: Props) {
   const sumBudget   = budgets.reduce((s, b) => s + b.amount, 0)
-  const totalBudget = totalCap ?? sumBudget          // manual cap overrides sum
-  const totalSpent  = budgets.reduce((s, b) => s + b.spent,  0)
+  const totalBudget = totalCap ?? sumBudget
+  const totalSpent  = budgets.reduce((s, b) => s + b.spent, 0)
   const remaining   = totalBudget - totalSpent
   const overBudget  = budgets.filter((b) => b.spent > b.amount).length
+  const healthScore = calculateBudgetHealthScore(budgets)
 
   const pct      = totalBudget > 0 ? Math.min((totalSpent / totalBudget) * 100, 100) : 0
-  const barColor = pct > 90 ? "bg-red-500" : pct > 70 ? "bg-yellow-500" : "bg-green-500"
+  const barColor = getProgressColor(pct)
 
   // ── edit-cap state ────────────────────────────────────────────────────────
   const [editing,  setEditing]  = React.useState(false)
@@ -39,8 +46,6 @@ export function BudgetOverview({ budgets, totalCap, onSetTotalCap }: Props) {
 
   const saveCap = async () => {
     const val = capInput.trim()
-
-    // Allow clearing → revert to sum
     if (val === "" || val === "0") {
       setSaving(true)
       await onSetTotalCap(null)
@@ -48,10 +53,8 @@ export function BudgetOverview({ budgets, totalCap, onSetTotalCap }: Props) {
       setEditing(false)
       return
     }
-
     const num = Number(val)
     if (isNaN(num) || num < 0) { setCapError("Enter a valid amount"); return }
-
     setSaving(true)
     const res = await onSetTotalCap(num)
     setSaving(false)
@@ -64,19 +67,24 @@ export function BudgetOverview({ budgets, totalCap, onSetTotalCap }: Props) {
       style: "currency", currency: "INR", maximumFractionDigits: 0,
     }).format(n)
 
+  // health ring color — inverse of progress (high score = good = green)
+  const ringColor =
+    healthScore >= 70 ? "#22c55e" :
+    healthScore >= 40 ? "#f59e0b" :
+    "#ef4444"
+
   // ─────────────────────────────────────────────────────────────────────────
   return (
     <div className="px-4 lg:px-6 flex flex-col gap-4">
 
-      {/* Summary cards */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      {/* ── Summary cards ── */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
 
-        {/* Total Budget card — editable */}
-        <div className="rounded-lg border bg-card p-4 flex flex-col gap-1 relative">
+        {/* Total Budget — editable */}
+        <Card className="p-4 flex flex-col gap-1 relative">
           <div className="flex items-center justify-between">
             <p className="text-xs text-muted-foreground">Total Budget</p>
 
-            {/* Edit / confirm / cancel buttons */}
             {!editing ? (
               <button
                 onClick={openEdit}
@@ -106,12 +114,11 @@ export function BudgetOverview({ budgets, totalCap, onSetTotalCap }: Props) {
             )}
           </div>
 
-          {/* Value or inline input */}
           {editing ? (
             <div className="flex flex-col gap-1 mt-0.5">
               <div className="flex items-center gap-1">
                 <span className="text-sm text-muted-foreground">₹</span>
-                <input
+                <Input
                   ref={inputRef}
                   type="number"
                   value={capInput}
@@ -120,15 +127,13 @@ export function BudgetOverview({ budgets, totalCap, onSetTotalCap }: Props) {
                     if (e.key === "Enter")  saveCap()
                     if (e.key === "Escape") cancelEdit()
                   }}
-                  className="w-full bg-transparent border-b border-border text-lg font-semibold text-foreground outline-none focus:border-primary"
+                  className="h-auto border-0 border-b rounded-none bg-transparent text-lg font-semibold px-0 focus-visible:ring-0 focus-visible:border-primary"
                   placeholder="e.g. 20000"
                 />
               </div>
               {capError && <p className="text-[10px] text-red-400">{capError}</p>}
               <p className="text-[10px] text-muted-foreground">
-                {totalCap !== null
-                  ? "Clear to auto-sum categories"
-                  : "Overrides sum of categories"}
+                {totalCap !== null ? "Clear to auto-sum categories" : "Overrides sum of categories"}
               </p>
             </div>
           ) : (
@@ -145,32 +150,70 @@ export function BudgetOverview({ budgets, totalCap, onSetTotalCap }: Props) {
               )}
             </div>
           )}
-        </div>
+        </Card>
 
-        {/* Other summary cards */}
-        {[
-          { label: "Total Spent",   value: fmt(totalSpent),  color: "text-red-400"    },
-          {
-            label: "Remaining",
-            value: fmt(remaining),
-            color: remaining >= 0 ? "text-green-400" : "text-red-400",
-          },
-          {
-            label: "Over Budget",
-            value: `${overBudget} categor${overBudget === 1 ? "y" : "ies"}`,
-            color: overBudget > 0 ? "text-yellow-400" : "text-green-400",
-          },
-        ].map(({ label, value, color }) => (
-          <div key={label} className="rounded-lg border bg-card p-4 flex flex-col gap-1">
-            <p className="text-xs text-muted-foreground">{label}</p>
-            <p className={`text-lg font-semibold ${color}`}>{value}</p>
+        {/* Total Spent */}
+        <Card className="p-4 flex flex-col gap-1">
+          <p className="text-xs text-muted-foreground">Total Spent</p>
+          <p className="text-lg font-semibold text-red-400">{fmt(totalSpent)}</p>
+        </Card>
+
+        {/* Remaining */}
+        <Card className="p-4 flex flex-col gap-1">
+          <p className="text-xs text-muted-foreground">Remaining</p>
+          <p className={`text-lg font-semibold ${remaining >= 0 ? "text-green-400" : "text-red-400"}`}>
+            {fmt(remaining)}
+          </p>
+        </Card>
+
+        {/* Over Budget */}
+        <Card className="p-4 flex flex-col gap-1">
+          <p className="text-xs text-muted-foreground">Over Budget</p>
+          <div className="flex items-end gap-1.5">
+            <p className={`text-lg font-semibold ${overBudget > 0 ? "text-yellow-400" : "text-green-400"}`}>
+              {overBudget}
+            </p>
+            <Badge
+              variant="outline"
+              className="mb-0.5 text-[10px] px-1.5 py-0"
+            >
+              {overBudget === 1 ? "category" : "categories"}
+            </Badge>
           </div>
-        ))}
+        </Card>
+
+        {/* Health Score — new from Codex, old card style */}
+        <Card className="p-4 flex items-center justify-between gap-3">
+          <div className="flex flex-col gap-1">
+            <p className="text-xs text-muted-foreground">Health Score</p>
+            <p className="text-lg font-semibold">{healthScore}/100</p>
+          </div>
+          {/* SVG ring */}
+          <div className="relative size-12 shrink-0">
+            <svg className="size-12 -rotate-90" viewBox="0 0 36 36" aria-hidden>
+              <circle
+                cx="18" cy="18" r="15.915"
+                fill="none" stroke="rgba(255,255,255,0.12)" strokeWidth="3"
+              />
+              <circle
+                cx="18" cy="18" r="15.915"
+                fill="none"
+                stroke={ringColor}
+                strokeWidth="3"
+                strokeDasharray={`${healthScore}, 100`}
+                strokeLinecap="round"
+              />
+            </svg>
+            <span className="absolute inset-0 grid place-items-center text-[10px] font-medium">
+              {healthScore}
+            </span>
+          </div>
+        </Card>
       </div>
 
-      {/* Overall progress bar */}
+      {/* ── Overall progress bar ── */}
       {totalBudget > 0 && (
-        <div className="rounded-lg border bg-card p-4 flex flex-col gap-2">
+        <Card className="p-4 flex flex-col gap-2">
           <div className="flex justify-between text-xs text-muted-foreground">
             <span>Overall spending</span>
             <span>{pct.toFixed(1)}% used</span>
@@ -181,14 +224,15 @@ export function BudgetOverview({ budgets, totalCap, onSetTotalCap }: Props) {
               style={{ width: `${pct}%` }}
             />
           </div>
-
-          {/* Show a marker if totalCap is set and differs from sum */}
           {totalCap !== null && totalCap !== sumBudget && (
-            <p className="text-[11px] text-muted-foreground">
-              Manual cap: {fmt(totalCap)} · Categories sum: {fmt(sumBudget)}
-            </p>
+            <>
+              <Separator className="my-0.5" />
+              <p className="text-[11px] text-muted-foreground">
+                Manual cap: {fmt(totalCap)} · Categories sum: {fmt(sumBudget)}
+              </p>
+            </>
           )}
-        </div>
+        </Card>
       )}
     </div>
   )
