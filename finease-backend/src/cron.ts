@@ -11,6 +11,10 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_KEY!
 )
 
+// Cooldown map to avoid spamming the log if a user's Google token is revoked (6 hour cooldown)
+const authCooldownMap = new Map<string, { lastFailed: number; error: string }>()
+const AUTH_COOLDOWN_MS = 6 * 60 * 60 * 1000
+
 async function processAllUsers() {
   console.log(`[cron] Running at ${new Date().toISOString()}`)
 
@@ -19,16 +23,32 @@ async function processAllUsers() {
     .from("gmail_tokens")
     .select("firebase_uid")
 
-  if (error) { console.error("[cron] Failed to fetch users:", error.message); return }
-  if (!tokens?.length) { console.log("[cron] No users with Gmail connected"); return }
+  if (error) {
+    console.error("[cron] Failed to fetch users from gmail_tokens:", error.message)
+    return
+  }
+  if (!tokens?.length) {
+    console.log("[cron] No users with Gmail connected")
+    return
+  }
 
-  console.log(`[cron] Processing ${tokens.length} users`)
+  console.log(`[cron] Processing ${tokens.length} user(s) with Gmail connections`)
 
   for (const { firebase_uid } of tokens) {
+    // Check if user is in auth cooldown
+    const cooldown = authCooldownMap.get(firebase_uid)
+    if (cooldown && Date.now() - cooldown.lastFailed < AUTH_COOLDOWN_MS) {
+      console.log(`[cron] Skipping ${firebase_uid} (auth cooldown active after previous failure)`)
+      continue
+    }
+
     try {
       console.log(`[cron] Fetching emails for ${firebase_uid}`)
       const emails = await fetchUPIEmails(firebase_uid)
-      console.log(`[cron] Found ${emails.length} new emails`)
+      console.log(`[cron] Found ${emails.length} new transaction email(s) for ${firebase_uid}`)
+
+      // Successful run — clear cooldown
+      authCooldownMap.delete(firebase_uid)
 
       for (const email of emails) {
         const parsed = await parseEmailWithAI(email.subject, email.body)
@@ -48,18 +68,18 @@ async function processAllUsers() {
           .insert({
             firebase_uid,
             transaction: parsed.transaction,
-            category:    parsed.category,
-            amount:      parsed.amount,
-            date:        parsed.date,
-            type:        parsed.type,
-            method:      parsed.method,
-            status:      parsed.status,
+            category: parsed.category,
+            amount: parsed.amount,
+            date: parsed.date,
+            type: parsed.type,
+            method: parsed.method,
+            status: parsed.status,
           })
 
         if (txError) {
           console.error(`[cron] Failed to insert transaction:`, txError.message)
         } else {
-          console.log(`[cron] ✅ Added: ${parsed.transaction} ₹${parsed.amount}`)
+          console.log(`[cron] ✅ Auto-logged transaction: "${parsed.transaction}" ₹${parsed.amount} for ${firebase_uid}`)
         }
 
         // Mark email as processed
@@ -69,7 +89,19 @@ async function processAllUsers() {
         })
       }
     } catch (err: any) {
-      console.error(`[cron] Error for user ${firebase_uid}:`, err.message)
+      const errMsg = err?.message || "Unknown error"
+      console.error(`[cron] Error for user ${firebase_uid}:`, errMsg)
+
+      if (
+        errMsg.includes("GMAIL_TOKEN_REVOKED") ||
+        errMsg.includes("invalid_grant") ||
+        errMsg.includes("invalid authentication credentials") ||
+        err?.code === 401 ||
+        err?.status === 401
+      ) {
+        authCooldownMap.set(firebase_uid, { lastFailed: Date.now(), error: errMsg })
+        console.warn(`[cron] Auth failure for ${firebase_uid}. Placed in 6-hour cooldown until user reconnects.`)
+      }
     }
   }
 }

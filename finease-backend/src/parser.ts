@@ -15,6 +15,8 @@ export type ParsedTransaction = {
   status:      string
 }
 
+import { cleanAndExtractJson } from "./scan"
+
 export async function parseEmailWithAI(
   subject: string,
   body: string
@@ -47,13 +49,13 @@ Rules:
 - Return raw JSON only, no markdown`
 
     const response = await groq.chat.completions.create({
-      model:    "llama3-8b-8192",
+      model:    "llama-3.3-70b-versatile",
       messages: [{ role: "user", content: prompt }],
       temperature: 0.1,
     })
 
     const text  = response.choices[0]?.message?.content ?? ""
-    const clean = text.replace(/```json|```/g, "").trim()
+    const clean = cleanAndExtractJson(text)
     const parsed = JSON.parse(clean)
 
     if (parsed.skip) return null

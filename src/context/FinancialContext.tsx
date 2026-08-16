@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react"
-import { getScopedSupabase, supabase } from "@/lib/supabase"
+import { apiFetch } from "@/lib/api-client"
 import { useAuth } from "@/context/AuthContext"
 import {
   computeBudgetSpent,
@@ -69,80 +69,73 @@ function writePersistedSelectedMonth(uid: string, month: string): void {
 }
 
 async function syncBudgetThresholdAlerts(
-  firebaseUid: string,
   month: string,
   budgets: Budget[]
 ): Promise<void> {
-  try {
-    await getScopedSupabase(firebaseUid, { force: true })
-  } catch {
-    return
-  }
   const threshold = 80
-
   const monthStart = `${month}-01T00:00:00.000Z`
-  const { data: existingRows } = await supabase
-    .from("notifications")
-    .select("metadata")
-    .eq("firebase_uid", firebaseUid)
-    .eq("type", "budget_alert")
-    .gte("created_at", monthStart)
 
-  const existingKeys = new Set<string>()
-  for (const row of existingRows ?? []) {
-    const maybeKey = (row as { metadata?: Record<string, unknown> }).metadata?.alert_key
-    if (typeof maybeKey === "string") existingKeys.add(maybeKey)
-  }
+  try {
+    const existingRows = await apiFetch<Array<{ metadata?: Record<string, unknown>; created_at: string }>>(
+      "/api/notifications"
+    )
 
-  for (const budget of budgets) {
-    if (budget.amount <= 0) continue
+    const existingKeys = new Set<string>()
+    for (const row of existingRows ?? []) {
+      if (row.created_at && row.created_at >= monthStart) {
+        const maybeKey = row.metadata?.alert_key
+        if (typeof maybeKey === "string") existingKeys.add(maybeKey)
+      }
+    }
 
-    const percentUsed = (budget.spent / budget.amount) * 100
-    if (percentUsed < threshold) continue
+    for (const budget of budgets) {
+      if (budget.amount <= 0) continue
 
-    const alertKey = `budget-threshold:${month}:${budget.category}:${Math.round(threshold)}`
-    if (existingKeys.has(alertKey)) continue
+      const percentUsed = (budget.spent / budget.amount) * 100
+      if (percentUsed < threshold) continue
 
-    const title =
-      percentUsed >= 100
-        ? `Budget exceeded: ${budget.category}`
-        : `Budget threshold reached: ${budget.category}`
+      const alertKey = `budget-threshold:${month}:${budget.category}:${Math.round(threshold)}`
+      if (existingKeys.has(alertKey)) continue
 
-    const message = `You've used ${percentUsed.toFixed(0)}% of ${budget.category} budget (Rs.${budget.spent.toLocaleString(
-      "en-IN"
-    )} of Rs.${budget.amount.toLocaleString("en-IN")}).`
+      const title =
+        percentUsed >= 100
+          ? `Budget exceeded: ${budget.category}`
+          : `Budget threshold reached: ${budget.category}`
 
-    await supabase.from("notifications").insert({
-      firebase_uid: firebaseUid,
-      type: "budget_alert",
-      title,
-      message,
-      metadata: {
-        alert_key: alertKey,
-        threshold,
-        category: budget.category,
-        spent: budget.spent,
-        budget: budget.amount,
-      },
-      read: false,
-    })
+      const message = `You've used ${percentUsed.toFixed(0)}% of ${budget.category} budget (Rs.${budget.spent.toLocaleString(
+        "en-IN"
+      )} of Rs.${budget.amount.toLocaleString("en-IN")}).`
 
-    existingKeys.add(alertKey)
+      await apiFetch("/api/notifications", {
+        method: "POST",
+        body: {
+          type: "budget_alert",
+          title,
+          message,
+          metadata: {
+            alert_key: alertKey,
+            threshold,
+            category: budget.category,
+            spent: budget.spent,
+            budget: budget.amount,
+          },
+          read: false,
+        },
+      })
+
+      existingKeys.add(alertKey)
+    }
+  } catch (err) {
+    console.warn("[syncBudgetThresholdAlerts] Notice:", err)
   }
 }
 
 async function upsertYearlySummaryIfNeeded(
-  uid: string,
   month: string,
   allBudgets: Budget[],
   allTransactions: Transaction[]
 ): Promise<void> {
   if (!month.endsWith("-01")) return
-  try {
-    await getScopedSupabase(uid, { force: true })
-  } catch {
-    return
-  }
 
   const year = Number(month.slice(0, 4)) - 1
   const yearPrefix = `${year}-`
@@ -174,42 +167,52 @@ async function upsertYearlySummaryIfNeeded(
   if (categories.size === 0) return
 
   const payload = Array.from(categories).map((category) => ({
-    firebase_uid: uid,
     year,
     category,
     total_budget: budgetByCategory.get(category) ?? 0,
     total_spent: spentByCategory.get(category) ?? 0,
   }))
 
-  await supabase
-    .from("yearly_budget_summary")
-    .upsert(payload, { onConflict: "firebase_uid,year,category" })
+  try {
+    await apiFetch("/api/notifications/yearly-summary", {
+      method: "POST",
+      body: { payload },
+    })
+  } catch (err) {
+    console.warn("[upsertYearlySummaryIfNeeded] Notice:", err)
+  }
 }
 
 async function createTransactionNotification(
-  firebaseUid: string,
   tx: Pick<Transaction, "transaction" | "amount" | "type" | "category">
 ): Promise<void> {
   const action = tx.type === "Credit" ? "received" : "spent"
   const title = tx.type === "Credit" ? "Income logged" : "Expense logged"
   const message = `You ${action} Rs.${Number(tx.amount || 0).toLocaleString("en-IN")} for ${tx.transaction} (${tx.category}).`
-  await supabase.from("notifications").insert({
-    firebase_uid: firebaseUid,
-    type: "transaction",
-    title,
-    message,
-    metadata: {
-      transaction: tx.transaction,
-      amount: tx.amount,
-      category: tx.category,
-      entry_type: tx.type,
-    },
-    read: false,
-  })
+
+  try {
+    await apiFetch("/api/notifications", {
+      method: "POST",
+      body: {
+        type: "transaction",
+        title,
+        message,
+        metadata: {
+          transaction: tx.transaction,
+          amount: tx.amount,
+          category: tx.category,
+          entry_type: tx.type,
+        },
+        read: false,
+      },
+    })
+  } catch (err) {
+    console.warn("[createTransactionNotification] Notice:", err)
+  }
 }
 
 export function FinancialProvider({ children }: { children: ReactNode }) {
-  const { user, supabaseReady } = useAuth()
+  const { user } = useAuth()
 
   const [transactions, setTransactions] = useState<Transaction[]>([])
   const [transactionsLoading, setTransactionsLoading] = useState(true)
@@ -238,103 +241,59 @@ export function FinancialProvider({ children }: { children: ReactNode }) {
     [user?.uid]
   )
 
-  const ensureUserScope = useCallback(async () => {
-    if (!user?.uid) return { error: "Not logged in" as const }
-    try {
-      await getScopedSupabase(user.uid, { force: true })
-      return { error: null as string | null }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to scope Supabase session."
-      return { error: message }
-    }
-  }, [user?.uid])
-
   const refetchTransactions = useCallback(async () => {
-    if (!user || !supabaseReady) return
+    if (!user) return
 
     setTransactionsLoading(true)
     setTransactionsError(null)
 
-    const scope = await ensureUserScope()
-    if (scope.error) {
-      setTransactionsError(scope.error)
+    try {
+      const data = await apiFetch<Transaction[]>("/api/transactions")
+      setTransactions(data ?? [])
+    } catch (err: any) {
+      setTransactionsError(err.message || "Failed to load transactions")
+    } finally {
       setTransactionsLoading(false)
-      return
     }
-
-    const { data, error } = await supabase
-      .from("transactions")
-      .select("*")
-      .eq("firebase_uid", user.uid)
-      .order("date", { ascending: false })
-
-    if (error) {
-      setTransactionsError(error.message)
-    } else {
-      setTransactions((data ?? []) as Transaction[])
-    }
-
-    setTransactionsLoading(false)
-  }, [user, supabaseReady, ensureUserScope])
+  }, [user])
 
   const refetchBudgets = useCallback(async () => {
-    if (!user || !supabaseReady) return
+    if (!user) return
 
     setBudgetsLoading(true)
     setBudgetsError(null)
 
-    const scope = await ensureUserScope()
-    if (scope.error) {
-      setBudgetsError(scope.error)
+    try {
+      const data = await apiFetch<Budget[]>("/api/budgets")
+      const normalized = (data ?? []).map((row) => ({
+        ...row,
+        amount: Number(row.amount) || 0,
+        spent: Number(row.spent) || 0,
+        duration: normalizeBudgetDuration(row.duration),
+      })) as Budget[]
+
+      setAllBudgetRows(normalized)
+    } catch (err: any) {
+      setBudgetsError(err.message || "Failed to load budgets")
+    } finally {
       setBudgetsLoading(false)
-      return
     }
-
-    const { data, error } = await supabase
-      .from("budgets")
-      .select("*")
-      .eq("firebase_uid", user.uid)
-      .order("month", { ascending: true })
-
-    if (error) {
-      setBudgetsError(error.message)
-      setBudgetsLoading(false)
-      return
-    }
-
-    const normalized = (data ?? []).map((row) => ({
-      ...row,
-      amount: Number(row.amount) || 0,
-      spent: Number(row.spent) || 0,
-      duration: normalizeBudgetDuration(row.duration),
-    })) as Budget[]
-
-    setAllBudgetRows(normalized)
-    setBudgetsLoading(false)
-  }, [user, supabaseReady, ensureUserScope])
+  }, [user])
 
   const refetchMonthCap = useCallback(async () => {
-    if (!user || !supabaseReady) return
+    if (!user) return
     const month = selectedMonth
 
-    const scope = await ensureUserScope()
-    if (scope.error) {
-      setBudgetsError(scope.error)
-      return
+    try {
+      const res = await apiFetch<{ total_cap: number | null }>(`/api/budgets/caps/${encodeURIComponent(month)}`)
+      setTotalCapByMonth((prev) => ({
+        ...prev,
+        [month]: res.total_cap ?? null,
+      }))
+    } catch (err: any) {
+      setBudgetsError(err.message || "Failed to load monthly cap")
     }
-
-    const { data: capRow } = await supabase
-      .from("user_budget_caps")
-      .select("total_cap")
-      .eq("firebase_uid", user.uid)
-      .eq("month", month)
-      .maybeSingle()
-
-    setTotalCapByMonth((prev) => ({
-      ...prev,
-      [month]: capRow?.total_cap ?? null,
-    }))
-  }, [user, supabaseReady, selectedMonth, ensureUserScope])
+  }, [user, selectedMonth])
 
   useEffect(() => {
     if (!user) {
@@ -346,19 +305,8 @@ export function FinancialProvider({ children }: { children: ReactNode }) {
       return
     }
 
-    if (!supabaseReady) {
-      setTransactionsLoading(true)
-      setBudgetsLoading(true)
-      return
-    }
-
-    void Promise.all([refetchTransactions(), refetchBudgets()])
-  }, [user, supabaseReady, refetchTransactions, refetchBudgets])
-
-  useEffect(() => {
-    if (!user || !supabaseReady) return
-    void refetchMonthCap()
-  }, [user, supabaseReady, selectedMonth, refetchMonthCap])
+    void Promise.all([refetchTransactions(), refetchBudgets(), refetchMonthCap()])
+  }, [user, refetchTransactions, refetchBudgets, refetchMonthCap])
 
   const budgets = useMemo(() => {
     const activeRows = allBudgetRows.filter((budget) =>
@@ -385,12 +333,11 @@ export function FinancialProvider({ children }: { children: ReactNode }) {
   const totalCap = totalCapByMonth[selectedMonth] ?? null
 
   useEffect(() => {
-    if (!user?.uid || !supabaseReady || budgetsLoading) return
-    void syncBudgetThresholdAlerts(user.uid, selectedMonth, budgets)
-    void upsertYearlySummaryIfNeeded(user.uid, selectedMonth, allBudgetRows, transactions)
+    if (!user?.uid || budgetsLoading) return
+    void syncBudgetThresholdAlerts(selectedMonth, budgets)
+    void upsertYearlySummaryIfNeeded(selectedMonth, allBudgetRows, transactions)
   }, [
     user?.uid,
-    supabaseReady,
     selectedMonth,
     budgets,
     budgetsLoading,
@@ -398,284 +345,202 @@ export function FinancialProvider({ children }: { children: ReactNode }) {
     transactions,
   ])
 
+  // Periodic passive sync and window focus sync (replacing Realtime websocket)
   useEffect(() => {
-    if (!user || !supabaseReady) return
+    if (!user) return
 
-    const channel = supabase
-      .channel(`financial-${user.uid}`)
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "transactions" },
-        () => {
-          void refetchTransactions()
-        }
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "budgets" },
-        () => {
-          void refetchBudgets()
-        }
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "user_budget_caps" },
-        () => {
-          void refetchMonthCap()
-        }
-      )
-      .subscribe()
+    const handleFocus = () => {
+      void refetchTransactions()
+      void refetchBudgets()
+    }
+
+    window.addEventListener("focus", handleFocus)
+    const interval = setInterval(() => {
+      void refetchTransactions()
+      void refetchBudgets()
+    }, 45000)
 
     return () => {
-      supabase.removeChannel(channel)
+      window.removeEventListener("focus", handleFocus)
+      clearInterval(interval)
     }
-  }, [user, supabaseReady, refetchTransactions, refetchBudgets, refetchMonthCap])
+  }, [user, refetchTransactions, refetchBudgets])
 
   const addTransaction = useCallback(
     async (t: TransactionInput) => {
-      if (!user || !supabaseReady) return { error: "Session is still syncing. Please try again." }
+      if (!user) return { error: "Please log in to add transactions." }
 
-      const scope = await ensureUserScope()
-      if (scope.error) {
-        setTransactionsError(scope.error)
-        return { error: scope.error }
+      try {
+        const data = await apiFetch<Transaction>("/api/transactions", {
+          method: "POST",
+          body: t,
+        })
+
+        setTransactions((prev) => {
+          const exists = prev.some((row) => row.id === data.id)
+          return exists ? prev : [data, ...prev]
+        })
+
+        void createTransactionNotification(data).catch(() => undefined)
+        return { data }
+      } catch (err: any) {
+        const message = err.message || "Failed to add transaction"
+        setTransactionsError(message)
+        return { error: message }
       }
-
-      const { data, error } = await supabase
-        .from("transactions")
-        .insert([{ ...t, firebase_uid: user.uid }])
-        .select()
-        .single()
-
-      if (error) {
-        setTransactionsError(error.message)
-        return { error: error.message }
-      }
-
-      setTransactions((prev) => {
-        const tx = data as Transaction
-        const exists = prev.some((row) => row.id === tx.id)
-        return exists ? prev : [tx, ...prev]
-      })
-
-      void createTransactionNotification(user.uid, data as Transaction).catch(() => undefined)
-
-      return { data: data as Transaction }
     },
-    [user, supabaseReady, ensureUserScope]
+    [user]
   )
 
   const updateTransaction = useCallback(
     async (id: number, updates: TransactionUpdateInput) => {
-      if (!user || !supabaseReady) return { error: "Session is still syncing. Please try again." }
+      if (!user) return { error: "Please log in to update transactions." }
 
-      const scope = await ensureUserScope()
-      if (scope.error) {
-        setTransactionsError(scope.error)
-        return { error: scope.error }
+      try {
+        const data = await apiFetch<Transaction>(`/api/transactions/${id}`, {
+          method: "PUT",
+          body: updates,
+        })
+
+        setTransactions((prev) =>
+          prev.map((row) => (row.id === id ? { ...row, ...data } : row))
+        )
+
+        return { data }
+      } catch (err: any) {
+        const message = err.message || "Failed to update transaction"
+        setTransactionsError(message)
+        return { error: message }
       }
-
-      const { data, error } = await supabase
-        .from("transactions")
-        .update(updates)
-        .eq("id", id)
-        .eq("firebase_uid", user.uid)
-        .select()
-        .single()
-
-      if (error) {
-        setTransactionsError(error.message)
-        return { error: error.message }
-      }
-
-      setTransactions((prev) =>
-        prev.map((row) => (row.id === id ? ({ ...row, ...(data as Transaction) }) : row))
-      )
-
-      return { data: data as Transaction }
     },
-    [user, supabaseReady, ensureUserScope]
+    [user]
   )
 
   const deleteTransaction = useCallback(
     async (id: number) => {
-      if (!user || !supabaseReady) return
+      if (!user) return
 
-      const scope = await ensureUserScope()
-      if (scope.error) {
-        setTransactionsError(scope.error)
-        return
+      try {
+        await apiFetch(`/api/transactions/${id}`, {
+          method: "DELETE",
+        })
+
+        setTransactions((prev) => prev.filter((row) => row.id !== id))
+      } catch (err: any) {
+        setTransactionsError(err.message || "Failed to delete transaction")
       }
-
-      const { error } = await supabase
-        .from("transactions")
-        .delete()
-        .eq("id", id)
-        .eq("firebase_uid", user.uid)
-
-      if (error) {
-        setTransactionsError(error.message)
-        return
-      }
-
-      setTransactions((prev) => prev.filter((row) => row.id !== id))
     },
-    [user, supabaseReady, ensureUserScope]
+    [user]
   )
 
   const addBudget = useCallback(
     async (input: BudgetInput) => {
-      if (!user || !supabaseReady) return { error: "Session is still syncing. Please try again." }
-
-      const scope = await ensureUserScope()
-      if (scope.error) {
-        setBudgetsError(scope.error)
-        return { error: scope.error }
-      }
+      if (!user) return { error: "Please log in to add budgets." }
 
       const normalizedDuration = normalizeBudgetDuration(input.duration)
 
-      const { data, error } = await supabase
-        .from("budgets")
-        .upsert(
-          {
-            firebase_uid: user.uid,
+      try {
+        const data = await apiFetch<Budget>("/api/budgets", {
+          method: "POST",
+          body: {
             category: input.category,
             amount: input.amount,
             month: selectedMonth,
             duration: normalizedDuration,
           },
-          { onConflict: "firebase_uid,category,month" }
-        )
-        .select()
-        .single()
+        })
 
-      if (error) {
-        setBudgetsError(error.message)
-        return { error: error.message }
+        const normalized: Budget = {
+          ...data,
+          amount: Number(data.amount) || 0,
+          spent: Number(data.spent) || 0,
+          duration: normalizeBudgetDuration(data.duration),
+        }
+
+        setAllBudgetRows((prev) => {
+          const index = prev.findIndex((row) => row.id === normalized.id)
+          if (index === -1) return [...prev, normalized]
+          const next = [...prev]
+          next[index] = normalized
+          return next
+        })
+
+        return { data: normalized }
+      } catch (err: any) {
+        const message = err.message || "Failed to create budget"
+        setBudgetsError(message)
+        return { error: message }
       }
-
-      const normalized = {
-        ...(data as Budget),
-        amount: Number((data as Budget).amount) || 0,
-        spent: Number((data as Budget).spent) || 0,
-        duration: normalizeBudgetDuration((data as Budget).duration),
-      }
-
-      setAllBudgetRows((prev) => {
-        const index = prev.findIndex((row) => row.id === normalized.id)
-        if (index === -1) return [...prev, normalized]
-        const next = [...prev]
-        next[index] = normalized
-        return next
-      })
-
-      return { data: normalized }
     },
-    [user, supabaseReady, selectedMonth, ensureUserScope]
+    [user, selectedMonth]
   )
 
   const updateBudget = useCallback(
     async (id: string, updates: BudgetUpdateInput) => {
-      if (!user || !supabaseReady) return { error: "Session is still syncing. Please try again." }
+      if (!user) return { error: "Please log in to update budgets." }
 
-      const scope = await ensureUserScope()
-      if (scope.error) {
-        setBudgetsError(scope.error)
-        return { error: scope.error }
-      }
-
-      const { data, error } = await supabase
-        .from("budgets")
-        .update({
-          category: updates.category,
-          amount: updates.amount,
-          duration: normalizeBudgetDuration(updates.duration),
+      try {
+        const data = await apiFetch<Budget>(`/api/budgets/${id}`, {
+          method: "PUT",
+          body: {
+            category: updates.category,
+            amount: updates.amount,
+            duration: normalizeBudgetDuration(updates.duration),
+          },
         })
-        .eq("id", id)
-        .eq("firebase_uid", user.uid)
-        .select()
-        .single()
 
-      if (error) {
-        setBudgetsError(error.message)
-        return { error: error.message }
+        const normalized: Budget = {
+          ...data,
+          amount: Number(data.amount) || 0,
+          spent: Number(data.spent) || 0,
+          duration: normalizeBudgetDuration(data.duration),
+        }
+
+        setAllBudgetRows((prev) => prev.map((row) => (row.id === id ? normalized : row)))
+        return { data: normalized }
+      } catch (err: any) {
+        const message = err.message || "Failed to update budget"
+        setBudgetsError(message)
+        return { error: message }
       }
-
-      const normalized = {
-        ...(data as Budget),
-        amount: Number((data as Budget).amount) || 0,
-        spent: Number((data as Budget).spent) || 0,
-        duration: normalizeBudgetDuration((data as Budget).duration),
-      }
-
-      setAllBudgetRows((prev) => prev.map((row) => (row.id === id ? normalized : row)))
-      return { data: normalized }
     },
-    [user, supabaseReady, ensureUserScope]
+    [user]
   )
 
   const deleteBudget = useCallback(
     async (id: string) => {
-      if (!user || !supabaseReady) return
+      if (!user) return
 
-      const scope = await ensureUserScope()
-      if (scope.error) {
-        setBudgetsError(scope.error)
-        return
+      try {
+        await apiFetch(`/api/budgets/${id}`, {
+          method: "DELETE",
+        })
+
+        setAllBudgetRows((prev) => prev.filter((row) => row.id !== id))
+      } catch (err: any) {
+        setBudgetsError(err.message || "Failed to delete budget")
       }
-
-      const { error } = await supabase
-        .from("budgets")
-        .delete()
-        .eq("id", id)
-        .eq("firebase_uid", user.uid)
-
-      if (error) {
-        setBudgetsError(error.message)
-        return
-      }
-
-      setAllBudgetRows((prev) => prev.filter((row) => row.id !== id))
     },
-    [user, supabaseReady, ensureUserScope]
+    [user]
   )
 
   const setMonthlyTotalCap = useCallback(
     async (cap: number | null) => {
-      if (!user || !supabaseReady) return { error: "Session is still syncing. Please try again." }
+      if (!user) return { error: "Please log in to configure budget cap." }
 
-      const scope = await ensureUserScope()
-      if (scope.error) {
-        return { error: scope.error }
-      }
+      try {
+        await apiFetch("/api/budgets/caps", {
+          method: "POST",
+          body: { month: selectedMonth, total_cap: cap },
+        })
 
-      if (cap === null) {
-        const { error } = await supabase
-          .from("user_budget_caps")
-          .delete()
-          .eq("firebase_uid", user.uid)
-          .eq("month", selectedMonth)
-
-        if (error) return { error: error.message }
-
-        setTotalCapByMonth((prev) => ({ ...prev, [selectedMonth]: null }))
+        setTotalCapByMonth((prev) => ({ ...prev, [selectedMonth]: cap }))
         return {}
+      } catch (err: any) {
+        return { error: err.message || "Failed to set budget cap" }
       }
-
-      const { error } = await supabase
-        .from("user_budget_caps")
-        .upsert(
-          { firebase_uid: user.uid, month: selectedMonth, total_cap: cap },
-          { onConflict: "firebase_uid,month" }
-        )
-
-      if (error) return { error: error.message }
-
-      setTotalCapByMonth((prev) => ({ ...prev, [selectedMonth]: cap }))
-      return {}
     },
-    [user, supabaseReady, selectedMonth, ensureUserScope]
+    [user, selectedMonth]
   )
 
   const value = useMemo<FinancialContextValue>(

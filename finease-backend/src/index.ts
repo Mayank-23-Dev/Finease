@@ -1,3 +1,5 @@
+console.log("[DEBUG] index.ts execution started")
+
 import cors from "cors"
 import express from "express"
 import dotenv from "dotenv"
@@ -6,6 +8,9 @@ import { startCron } from "./cron"
 import stockRouter from "./stock"
 import merchantRouter from "./merchant"
 import scanRouter from "./scan"
+import transactionsRouter from "./routes/transactions"
+import budgetsRouter from "./routes/budgets"
+import notificationsRouter from "./routes/notifications"
 
 dotenv.config()
 
@@ -121,6 +126,11 @@ app.use("/api/import-media", (req, res, next) => {
   scanRouter(req, res, next)
 })
 
+// ── Authenticated Data API Routes (Firebase Auth Verified) ───────────────────
+app.use("/api/transactions", transactionsRouter)
+app.use("/api/budgets", budgetsRouter)
+app.use("/api/notifications", notificationsRouter)
+
 // ── Gmail OAuth routes ───────────────────────────────────────────────────────
 app.get("/auth/gmail", (req, res) => {
   const firebaseUid = req.query.uid as string
@@ -182,6 +192,45 @@ app.use((err: any, req: express.Request, res: express.Response, _next: express.N
     code: err.code || "INTERNAL_ERROR",
   })
 })
+
+function checkStartupEnvironment() {
+  console.log("[DEBUG] checkStartupEnvironment() called, GROQ_API_KEY present:", !!process.env.GROQ_API_KEY)
+  const groqKey = process.env.GROQ_API_KEY?.trim()
+  const openRouterKey = process.env.OPENROUTER_API_KEY?.trim()
+  const twelveKey = process.env.TWELVE_DATA_KEY?.trim()
+  const tavilyKey = process.env.TAVILY_API_KEY?.trim()
+
+  console.log("================================================================================")
+  console.log(`🚀 [FinEase Backend] Booting on port ${PORT} in ${process.env.NODE_ENV || "development"} mode`)
+  console.log(`🌐 [CORS] Allowed Origins:`, ALLOWED_ORIGINS.join(", "))
+  
+  if (!groqKey) {
+    console.error("❌ ------------------------------------------------------------------------- ❌")
+    console.error("❌ [STARTUP WARNING] GROQ_API_KEY is NOT set in the environment!            ❌")
+    console.error("❌ AI receipt scanning (/scan/receipt, /scan/multi) will fail until set.    ❌")
+    console.error("❌ Set GROQ_API_KEY in Render Environment Variables and redeploy.          ❌")
+    console.error("❌ ------------------------------------------------------------------------- ❌")
+  } else if (groqKey.startsWith("eyJ")) {
+    console.error("⚠️ [STARTUP WARNING] GROQ_API_KEY looks like a JWT token (e.g. Supabase key), NOT a Groq API key (starts with 'gsk_')!")
+  } else {
+    const masked = groqKey.slice(0, 6) + "..." + groqKey.slice(-4)
+    console.log(`✅ [STARTUP] GROQ_API_KEY is configured: ${masked}`)
+  }
+
+  if (openRouterKey) {
+    console.log(`✅ [STARTUP] OPENROUTER_API_KEY configured (AI fallback)`)
+  }
+  if (twelveKey) {
+    console.log(`✅ [STARTUP] TWELVE_DATA_KEY configured`)
+  }
+  if (tavilyKey) {
+    console.log(`✅ [STARTUP] TAVILY_API_KEY configured`)
+  }
+  console.log("================================================================================")
+}
+
+// Execute startup check synchronously and unconditionally BEFORE app.listen
+checkStartupEnvironment()
 
 app.listen(PORT, () => {
   console.log(`FinEase backend running on port ${PORT}`)
