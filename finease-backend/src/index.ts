@@ -143,8 +143,20 @@ app.get("/auth/gmail/callback", async (req, res) => {
   }
 })
 
-// ── Health check ─────────────────────────────────────────────────────────────
-app.get("/health", (_req, res) => res.json({ status: "ok" }))
+// ── Health check (No Auth, CORS enabled) ─────────────────────────────────────
+app.get("/health", (req, res) => {
+  const origin = req.headers.origin
+  if (origin && isOriginAllowed(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin)
+    res.setHeader("Access-Control-Allow-Credentials", "true")
+  }
+  res.json({
+    status: "ok",
+    service: "finease-backend",
+    timestamp: new Date().toISOString(),
+    originDetected: origin || "none",
+  })
+})
 
 // ── 404 Handler with CORS ────────────────────────────────────────────────────
 app.use((req, res) => {
