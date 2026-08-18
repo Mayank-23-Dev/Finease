@@ -113,7 +113,15 @@ const VALID_METHODS = [
 ] as const
 
 const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-const GROQ_MODEL = "llama-3.1-8b-instant"
+const GROQ_FALLBACK_MODELS = [
+  "openai/gpt-oss-120b",
+  "openai/gpt-oss-20b",
+  "qwen/qwen3.6-27b",
+  "groq/compound",
+  "llama-3.3-70b-versatile",
+  "llama-3.1-8b-instant",
+] as const
+const GROQ_MODEL = GROQ_FALLBACK_MODELS[0]
 
 function formatAmount(amount: number): string {
   return `Rs.${amount.toLocaleString("en-IN")}`
@@ -1192,27 +1200,46 @@ function getSoftRedirectMessage(input: string, languageMode: LanguageMode): stri
 }
 
 async function callGroq(apiKey: string, systemPrompt: string, history: Message[]): Promise<string> {
-  const response = await fetch(GROQ_API_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: GROQ_MODEL,
-      messages: [{ role: "system", content: systemPrompt }, ...history.map((m) => ({ role: m.role, content: m.content }))],
-      temperature: 0.5,
-      max_tokens: 900,
-    }),
-  })
+  let lastError: Error | null = null
 
-  if (!response.ok) {
-    const errorPayload = await response.json().catch(() => ({}))
-    throw new Error(errorPayload?.error?.message ?? `Groq error (${response.status})`)
+  for (const model of GROQ_FALLBACK_MODELS) {
+    try {
+      const response = await fetch(GROQ_API_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: "system", content: systemPrompt }, ...history.map((m) => ({ role: m.role, content: m.content }))],
+          temperature: 0.5,
+          max_tokens: 900,
+        }),
+      })
+
+      if (!response.ok) {
+        const errorPayload = await response.json().catch(() => ({}))
+        const errMsg = errorPayload?.error?.message ?? `Groq error (${response.status})`
+        if (response.status === 404 || errMsg.toLowerCase().includes("does not exist") || errMsg.toLowerCase().includes("access")) {
+          lastError = new Error(errMsg)
+          continue
+        }
+        throw new Error(errMsg)
+      }
+
+      const data = await response.json()
+      return data?.choices?.[0]?.message?.content?.trim() ?? "I could not generate a response."
+    } catch (err: any) {
+      lastError = err
+      if (err.message && (err.message.toLowerCase().includes("does not exist") || err.message.toLowerCase().includes("access"))) {
+        continue
+      }
+      throw err
+    }
   }
 
-  const data = await response.json()
-  return data?.choices?.[0]?.message?.content?.trim() ?? "I could not generate a response."
+  throw lastError ?? new Error("Groq request failed with all available models.")
 }
 
 async function addDrafts(

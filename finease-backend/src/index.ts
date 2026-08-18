@@ -144,12 +144,14 @@ app.get("/auth/gmail/callback", async (req, res) => {
   const state = req.query.state as string
   if (!code || !state) return res.status(400).json({ error: "Missing code or state" })
 
+  const baseUrl = (process.env.FRONTEND_URL?.split(",")[0] || "https://finease.tech").replace(/\/+$/, "")
+
   try {
     await handleCallback(code, state)
-    res.redirect("https://finease.tech/dashboard/settings?gmail=connected")
+    res.redirect(`${baseUrl}/dashboard/settings?gmail=connected`)
   } catch (err: any) {
     console.error("Callback error:", err.message)
-    res.redirect("https://finease.tech/dashboard/settings?gmail=error")
+    res.redirect(`${baseUrl}/dashboard/settings?gmail=error`)
   }
 })
 
@@ -194,37 +196,33 @@ app.use((err: any, req: express.Request, res: express.Response, _next: express.N
 })
 
 function checkStartupEnvironment() {
-  console.log("[DEBUG] checkStartupEnvironment() called, GROQ_API_KEY present:", !!process.env.GROQ_API_KEY)
   const groqKey = process.env.GROQ_API_KEY?.trim()
-  const openRouterKey = process.env.OPENROUTER_API_KEY?.trim()
-  const twelveKey = process.env.TWELVE_DATA_KEY?.trim()
-  const tavilyKey = process.env.TAVILY_API_KEY?.trim()
+  const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim()
+  const supabaseUrl = process.env.SUPABASE_URL?.trim()
 
   console.log("================================================================================")
   console.log(`🚀 [FinEase Backend] Booting on port ${PORT} in ${process.env.NODE_ENV || "development"} mode`)
   console.log(`🌐 [CORS] Allowed Origins:`, ALLOWED_ORIGINS.join(", "))
+  console.log(`📧 [Service] Email Transaction Detection & Background Cron Engine`)
   
   if (!groqKey) {
-    console.error("❌ ------------------------------------------------------------------------- ❌")
-    console.error("❌ [STARTUP WARNING] GROQ_API_KEY is NOT set in the environment!            ❌")
-    console.error("❌ AI receipt scanning (/scan/receipt, /scan/multi) will fail until set.    ❌")
-    console.error("❌ Set GROQ_API_KEY in Render Environment Variables and redeploy.          ❌")
-    console.error("❌ ------------------------------------------------------------------------- ❌")
+    console.error("⚠️ [STARTUP WARNING] GROQ_API_KEY is NOT set in backend environment!")
+    console.error("⚠️ Automated email transaction extraction will fail until configured.")
   } else if (groqKey.startsWith("eyJ")) {
-    console.error("⚠️ [STARTUP WARNING] GROQ_API_KEY looks like a JWT token (e.g. Supabase key), NOT a Groq API key (starts with 'gsk_')!")
+    console.error("⚠️ [STARTUP WARNING] GROQ_API_KEY looks like a JWT token, not a Groq key (starts with 'gsk_')!")
   } else {
     const masked = groqKey.slice(0, 6) + "..." + groqKey.slice(-4)
-    console.log(`✅ [STARTUP] GROQ_API_KEY is configured: ${masked}`)
+    console.log(`✅ [STARTUP] GROQ_API_KEY configured for Email AI Parser: ${masked}`)
   }
 
-  if (openRouterKey) {
-    console.log(`✅ [STARTUP] OPENROUTER_API_KEY configured (AI fallback)`)
+  if (googleClientId) {
+    console.log(`✅ [STARTUP] GOOGLE_CLIENT_ID configured for Gmail OAuth`)
+  } else {
+    console.warn(`⚠️ [STARTUP] GOOGLE_CLIENT_ID is missing — Gmail OAuth will not work.`)
   }
-  if (twelveKey) {
-    console.log(`✅ [STARTUP] TWELVE_DATA_KEY configured`)
-  }
-  if (tavilyKey) {
-    console.log(`✅ [STARTUP] TAVILY_API_KEY configured`)
+
+  if (supabaseUrl) {
+    console.log(`✅ [STARTUP] Supabase connected: ${supabaseUrl}`)
   }
   console.log("================================================================================")
 }

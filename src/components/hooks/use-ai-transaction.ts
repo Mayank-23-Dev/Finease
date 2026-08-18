@@ -105,31 +105,48 @@ export function useAITransaction() {
 
       const today = format(new Date(), "yyyy-MM-dd")
 
-      const res = await fetch(GROQ_API_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: "meta-llama/llama-4-maverick-17b-128e-instruct",
-          messages: [
-            { role: "system", content: `${SYSTEM_PROMPT}\nToday's date is ${today}.` },
-            { role: "user", content: message },
-          ],
-          temperature: 0.1,
-          max_tokens: 350,
-          response_format: { type: "json_object" },
-        }),
-      })
+      const models = [
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.6-27b",
+        "groq/compound",
+      ]
 
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}))
-        console.error("[useAITransaction] Groq error:", err)
-        return null
+      let data: any = null
+
+      for (const model of models) {
+        try {
+          const res = await fetch(GROQ_API_URL, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+              model,
+              messages: [
+                { role: "system", content: `${SYSTEM_PROMPT}\nToday's date is ${today}.` },
+                { role: "user", content: message },
+              ],
+              temperature: 0.1,
+              max_tokens: 350,
+              response_format: { type: "json_object" },
+            }),
+          })
+
+          if (res.ok) {
+            data = await res.json()
+            break
+          }
+        } catch {
+          continue
+        }
       }
 
-      const data = await res.json()
+      if (!data) {
+        console.error("[useAITransaction] All Groq models failed")
+        return null
+      }
       const content = data?.choices?.[0]?.message?.content ?? "{}"
       const parsed = JSON.parse(content)
 

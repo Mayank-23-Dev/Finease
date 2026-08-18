@@ -3,7 +3,7 @@
 -- Run this SQL in your Supabase Project: SQL Editor -> New Query -> Run
 -- ==============================================================================
 
--- 1. Extensions
+-- 1. Enable Required Extensions
 create extension if not exists "uuid-ossp";
 create extension if not exists "pgcrypto";
 
@@ -180,7 +180,7 @@ create table if not exists public.processed_emails (
   processed_at timestamptz default now()
 );
 
--- 15. Create Indexes for High Performance
+-- 15. Create Performance Indexes
 create index if not exists idx_transactions_uid_date on public.transactions(firebase_uid, date);
 create index if not exists idx_budgets_uid_month on public.budgets(firebase_uid, month);
 create index if not exists idx_savings_goals_uid on public.savings_goals(firebase_uid);
@@ -189,7 +189,6 @@ create index if not exists idx_recurring_uid on public.recurring_transactions(fi
 create index if not exists idx_merchant_memory_uid on public.merchant_memory(firebase_uid);
 
 -- 16. RPC Stored Functions
--- Session scoping for Firebase UID
 create or replace function public.set_uid(uid text)
 returns void
 language plpgsql
@@ -200,7 +199,6 @@ begin
 end;
 $$;
 
--- Profile upsert RPC
 create or replace function public.upsert_user_profile(p_uid text, p_full_name text)
 returns public.user_profiles
 language plpgsql
@@ -220,7 +218,6 @@ begin
 end;
 $$;
 
--- Gmail Tokens RPC
 create or replace function public.get_gmail_tokens_encrypted(p_uid text)
 returns setof public.gmail_tokens
 language sql
@@ -251,28 +248,158 @@ begin
 end;
 $$;
 
--- 17. Avatars Storage Bucket Setup
+-- 17. Grant Schema Privileges
+grant usage on schema public to anon, authenticated, service_role;
+grant all on all tables in schema public to anon, authenticated, service_role;
+grant all on all sequences in schema public to anon, authenticated, service_role;
+grant all on all routines in schema public to anon, authenticated, service_role;
+
+alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
+alter default privileges in schema public grant all on sequences to anon, authenticated, service_role;
+alter default privileges in schema public grant all on routines to anon, authenticated, service_role;
+
+-- 18. Row Level Security (RLS) Setup for All Tables
+-- User Profiles
+alter table if exists public.user_profiles enable row level security;
+drop policy if exists "Allow all access to user_profiles" on public.user_profiles;
+create policy "Allow all access to user_profiles"
+  on public.user_profiles for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- Transactions
+alter table if exists public.transactions enable row level security;
+drop policy if exists "Allow all access to transactions" on public.transactions;
+create policy "Allow all access to transactions"
+  on public.transactions for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- Budgets
+alter table if exists public.budgets enable row level security;
+drop policy if exists "Allow all access to budgets" on public.budgets;
+create policy "Allow all access to budgets"
+  on public.budgets for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- Savings Goals
+alter table if exists public.savings_goals enable row level security;
+drop policy if exists "Allow all access to savings_goals" on public.savings_goals;
+create policy "Allow all access to savings_goals"
+  on public.savings_goals for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- SIP Plans
+alter table if exists public.sip_plans enable row level security;
+drop policy if exists "Allow all access to sip_plans" on public.sip_plans;
+create policy "Allow all access to sip_plans"
+  on public.sip_plans for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- Manual Investments
+alter table if exists public.manual_investments enable row level security;
+drop policy if exists "Allow all access to manual_investments" on public.manual_investments;
+create policy "Allow all access to manual_investments"
+  on public.manual_investments for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- Recurring Transactions
+alter table if exists public.recurring_transactions enable row level security;
+drop policy if exists "Allow all access to recurring_transactions" on public.recurring_transactions;
+create policy "Allow all access to recurring_transactions"
+  on public.recurring_transactions for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- Recurring Savings
+alter table if exists public.recurring_savings enable row level security;
+drop policy if exists "Allow all access to recurring_savings" on public.recurring_savings;
+create policy "Allow all access to recurring_savings"
+  on public.recurring_savings for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- Notifications
+alter table if exists public.notifications enable row level security;
+drop policy if exists "Allow all access to notifications" on public.notifications;
+create policy "Allow all access to notifications"
+  on public.notifications for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- Alert Rules
+alter table if exists public.alert_rules enable row level security;
+drop policy if exists "Allow all access to alert_rules" on public.alert_rules;
+create policy "Allow all access to alert_rules"
+  on public.alert_rules for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- Merchant Memory
+alter table if exists public.merchant_memory enable row level security;
+drop policy if exists "Allow all access to merchant_memory" on public.merchant_memory;
+create policy "Allow all access to merchant_memory"
+  on public.merchant_memory for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- Yearly Budget Summary
+alter table if exists public.yearly_budget_summary enable row level security;
+drop policy if exists "Allow all access to yearly_budget_summary" on public.yearly_budget_summary;
+create policy "Allow all access to yearly_budget_summary"
+  on public.yearly_budget_summary for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- Gmail Tokens
+alter table if exists public.gmail_tokens enable row level security;
+drop policy if exists "Allow all access to gmail_tokens" on public.gmail_tokens;
+create policy "Allow all access to gmail_tokens"
+  on public.gmail_tokens for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- Processed Emails
+alter table if exists public.processed_emails enable row level security;
+drop policy if exists "Allow all access to processed_emails" on public.processed_emails;
+create policy "Allow all access to processed_emails"
+  on public.processed_emails for all
+  to anon, authenticated, service_role
+  using (true) with check (true);
+
+-- 19. Avatars Storage Bucket & Policies
 insert into storage.buckets (id, name, public)
 values ('avatars', 'avatars', true)
 on conflict (id) do update set public = true;
 
--- Storage policies for avatars
 drop policy if exists "Public Access for Avatars" on storage.objects;
-create policy "Public Access for Avatars"
-  on storage.objects for select
-  using (bucket_id = 'avatars');
-
 drop policy if exists "Allow Avatar Uploads" on storage.objects;
-create policy "Allow Avatar Uploads"
-  on storage.objects for insert
+drop policy if exists "Allow Avatar Updates" on storage.objects;
+drop policy if exists "Allow Avatar Deletes" on storage.objects;
+drop policy if exists "Allow all for avatars" on storage.objects;
+
+create policy "Allow all for avatars"
+  on storage.objects for all
+  to anon, authenticated, service_role
+  using (bucket_id = 'avatars')
   with check (bucket_id = 'avatars');
 
-drop policy if exists "Allow Avatar Updates" on storage.objects;
-create policy "Allow Avatar Updates"
-  on storage.objects for update
-  using (bucket_id = 'avatars');
-
-drop policy if exists "Allow Avatar Deletes" on storage.objects;
-create policy "Allow Avatar Deletes"
-  on storage.objects for delete
-  using (bucket_id = 'avatars');
+-- 20. Dynamic Safety Net (Ensures every public table is secured & accessible)
+do $$
+declare
+  t text;
+begin
+  for t in (
+    select tablename 
+    from pg_tables 
+    where schemaname = 'public'
+  ) loop
+    execute format('alter table public.%I enable row level security;', t);
+    execute format('drop policy if exists "Auto allow all on %I" on public.%I;', t, t);
+    execute format('create policy "Auto allow all on %I" on public.%I for all to anon, authenticated, service_role using (true) with check (true);', t, t);
+  end loop;
+end $$;

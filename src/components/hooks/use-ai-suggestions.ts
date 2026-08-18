@@ -4,7 +4,13 @@ import type { Budget } from "@/components/hooks/use-budgets"
 import type { FinancialMetrics } from "@/lib/financial-metrics"
 
 const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-const GROQ_MODEL = "llama-3.1-8b-instant"
+const GROQ_FALLBACK_MODELS = [
+  "openai/gpt-oss-120b",
+  "openai/gpt-oss-20b",
+  "qwen/qwen3.6-27b",
+  "groq/compound",
+  "llama-3.3-70b-versatile",
+] as const
 const CACHE_KEY = "finease_ai_suggestions"
 
 function buildHash(transactions: Transaction[], budgets: Budget[], metrics: FinancialMetrics, salt: number): string {
@@ -100,37 +106,45 @@ Output Rules:
 - Separate each suggestion with "|" only.
 - Return no extra wrapper text.`
 
-  try {
-    const res = await fetch(GROQ_API_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: GROQ_MODEL,
-        messages: [
-          { role: "system", content: "You are a personal finance assistant for Indian users." },
-          { role: "user", content: prompt },
-        ],
-        temperature: 0.4,
-        max_tokens: 800,
-      }),
-    })
+  for (const model of GROQ_FALLBACK_MODELS) {
+    try {
+      const res = await fetch(GROQ_API_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: "system", content: "You are a personal finance assistant for Indian users." },
+            { role: "user", content: prompt },
+          ],
+          temperature: 0.4,
+          max_tokens: 800,
+        }),
+      })
 
-    if (!res.ok) return []
-    const data = await res.json()
-    const content = data?.choices?.[0]?.message?.content ?? ""
-    const suggestions = content
-      .split("|")
-      .map((line: string) => normalizeSuggestionText(line, metrics.savingsRate))
-      .filter(Boolean)
-      .slice(0, 6)
+      if (!res.ok) {
+        continue
+      }
+      const data = await res.json()
+      const content = data?.choices?.[0]?.message?.content ?? ""
+      const suggestions = content
+        .split("|")
+        .map((line: string) => normalizeSuggestionText(line, metrics.savingsRate))
+        .filter(Boolean)
+        .slice(0, 6)
 
-    return suggestions
-  } catch {
-    return []
+      if (suggestions.length > 0) {
+        return suggestions
+      }
+    } catch {
+      continue
+    }
   }
+
+  return []
 }
 
 export function useAISuggestions(

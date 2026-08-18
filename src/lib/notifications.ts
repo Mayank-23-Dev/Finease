@@ -245,7 +245,7 @@ export async function generateAIInsight(
         Authorization: `Bearer ${GROQ_KEY}`,
       },
       body: JSON.stringify({
-        model: "llama-3.1-8b-instant",
+        model: "openai/gpt-oss-120b",
         max_tokens: 100,
         temperature: 0.4,
         messages: [
@@ -277,7 +277,7 @@ export async function generateAIInsight(
       title: "AI Spending Insight",
       message: insight,
       metadata: {
-        model: "llama-3.1-8b-instant",
+        model: "openai/gpt-oss-120b",
         spend_data: spendByCategory,
       },
     })

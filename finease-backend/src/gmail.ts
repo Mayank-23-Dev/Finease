@@ -45,10 +45,12 @@ export async function handleCallback(code: string, firebaseUid: string) {
   let refreshToken = tokens.refresh_token
 
   if (!refreshToken) {
-    const { data: existingRows, error: existingErr } = await supabase
-      .rpc("get_gmail_tokens_encrypted", { p_uid: firebaseUid })
-    if (existingErr) throw new Error(existingErr.message)
-    const existing = (existingRows?.[0] as GmailTokenRow | undefined) ?? null
+    // Check direct table first
+    const { data: existing, error: existingErr } = await supabase
+      .from("gmail_tokens")
+      .select("refresh_token")
+      .eq("firebase_uid", firebaseUid)
+      .maybeSingle()
 
     if (existing?.refresh_token) {
       refreshToken = existing.refresh_token
@@ -58,47 +60,70 @@ export async function handleCallback(code: string, firebaseUid: string) {
     }
   }
 
-  const { error } = await supabase.rpc("upsert_gmail_tokens_encrypted", {
-    p_uid: firebaseUid,
-    p_access_token: tokens.access_token ?? null,
-    p_refresh_token: refreshToken ?? null,
-    p_expiry_date: tokens.expiry_date ?? null,
-  })
+  // Direct table upsert
+  const { error: upsertErr } = await supabase
+    .from("gmail_tokens")
+    .upsert(
+      {
+        firebase_uid: firebaseUid,
+        access_token: tokens.access_token ?? null,
+        refresh_token: refreshToken ?? null,
+        expiry_date: tokens.expiry_date ?? null,
+      },
+      { onConflict: "firebase_uid" }
+    )
 
-  if (error) throw new Error(error.message)
+  if (upsertErr) {
+    console.error("[gmail] Direct token upsert failed:", upsertErr.message)
+    throw new Error(upsertErr.message)
+  }
+
+  // Also update user_profiles.gmail_connected = true
+  await supabase
+    .from("user_profiles")
+    .update({ gmail_connected: true })
+    .eq("firebase_uid", firebaseUid)
+
   console.log(`[gmail] Gmail connected successfully for user ${firebaseUid} ✅`)
 }
 
 // ── Get OAuth client with fresh access token ──────────────────
 export async function getClientForUser(firebaseUid: string) {
-  const { data: rows, error } = await supabase
-    .rpc("get_gmail_tokens_encrypted", { p_uid: firebaseUid })
+  const { data: row, error } = await supabase
+    .from("gmail_tokens")
+    .select("access_token, refresh_token, expiry_date")
+    .eq("firebase_uid", firebaseUid)
+    .maybeSingle()
 
   if (error) throw new Error(error.message)
-  const data = (rows?.[0] as GmailTokenRow | undefined) ?? null
-  if (!data) throw new Error("No Gmail token found for user")
+  if (!row) throw new Error("No Gmail token found for user")
 
-  if (!data.refresh_token && !data.access_token) {
+  if (!row.refresh_token && !row.access_token) {
     throw new Error("GMAIL_TOKEN_REVOKED: No access or refresh token found for user")
   }
 
   const oauth2Client = getOAuthClient()
   oauth2Client.setCredentials({
-    access_token: data.access_token,
-    refresh_token: data.refresh_token,
-    expiry_date: data.expiry_date,
+    access_token: row.access_token,
+    refresh_token: row.refresh_token,
+    expiry_date: row.expiry_date,
   })
 
-  // Listener for token events
+  // Listener for token refresh events
   oauth2Client.on("tokens", async (tokens) => {
     if (tokens.access_token) {
       try {
-        await supabase.rpc("upsert_gmail_tokens_encrypted", {
-          p_uid: firebaseUid,
-          p_access_token: tokens.access_token,
-          p_refresh_token: tokens.refresh_token || data.refresh_token,
-          p_expiry_date: tokens.expiry_date ?? null,
-        })
+        await supabase
+          .from("gmail_tokens")
+          .upsert(
+            {
+              firebase_uid: firebaseUid,
+              access_token: tokens.access_token,
+              refresh_token: tokens.refresh_token || row.refresh_token,
+              expiry_date: tokens.expiry_date ?? null,
+            },
+            { onConflict: "firebase_uid" }
+          )
       } catch (err: any) {
         console.error(`[gmail] Failed to save updated tokens for ${firebaseUid}:`, err.message)
       }
@@ -106,18 +131,23 @@ export async function getClientForUser(firebaseUid: string) {
   })
 
   // Proactively ensure valid access token using refresh_token
-  if (data.refresh_token) {
+  if (row.refresh_token) {
     try {
       const refreshResult = await oauth2Client.refreshAccessToken()
       const newCredentials = refreshResult.credentials
       if (newCredentials.access_token) {
         oauth2Client.setCredentials(newCredentials)
-        await supabase.rpc("upsert_gmail_tokens_encrypted", {
-          p_uid: firebaseUid,
-          p_access_token: newCredentials.access_token,
-          p_refresh_token: newCredentials.refresh_token || data.refresh_token,
-          p_expiry_date: newCredentials.expiry_date ?? null,
-        })
+        await supabase
+          .from("gmail_tokens")
+          .upsert(
+            {
+              firebase_uid: firebaseUid,
+              access_token: newCredentials.access_token,
+              refresh_token: newCredentials.refresh_token || row.refresh_token,
+              expiry_date: newCredentials.expiry_date ?? null,
+            },
+            { onConflict: "firebase_uid" }
+          )
       }
     } catch (refreshErr: any) {
       const errMsg = refreshErr?.message || ""
