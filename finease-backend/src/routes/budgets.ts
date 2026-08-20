@@ -32,7 +32,7 @@ router.get("/", async (req: AuthenticatedRequest, res: Response) => {
 // ── POST /api/budgets ─────────────────────────────────────────────────────────
 router.post("/", async (req: AuthenticatedRequest, res: Response) => {
   const uid = req.user!.uid
-  const { category, amount, month, duration = "Monthly", spent = 0 } = req.body
+  const { category, amount, month, duration = "monthly" } = req.body
 
   if (!category || amount === undefined || !month) {
     return res.status(400).json({
@@ -44,16 +44,18 @@ router.post("/", async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { data, error } = await supabaseAdmin
       .from("budgets")
-      .insert([
-        {
-          firebase_uid: uid,
-          category: String(category).trim(),
-          amount: Number(amount),
-          spent: Number(spent || 0),
-          month: String(month).trim(),
-          duration: String(duration || "Monthly").trim(),
-        },
-      ])
+      .upsert(
+        [
+          {
+            firebase_uid: uid,
+            category: String(category).trim(),
+            amount: Number(amount),
+            month: String(month).trim(),
+            duration: String(duration || "monthly").trim().toLowerCase(),
+          },
+        ],
+        { onConflict: "firebase_uid,category,month" }
+      )
       .select()
       .single()
 
@@ -72,13 +74,12 @@ router.post("/", async (req: AuthenticatedRequest, res: Response) => {
 router.put("/:id", async (req: AuthenticatedRequest, res: Response) => {
   const uid = req.user!.uid
   const budgetId = req.params.id
-  const updates = { ...req.body }
+  const updates: Record<string, any> = {}
 
-  delete updates.firebase_uid
-  delete updates.id
-
-  if (updates.amount !== undefined) updates.amount = Number(updates.amount)
-  if (updates.spent !== undefined) updates.spent = Number(updates.spent)
+  if (req.body.category !== undefined) updates.category = String(req.body.category).trim()
+  if (req.body.amount !== undefined) updates.amount = Number(req.body.amount)
+  if (req.body.duration !== undefined) updates.duration = String(req.body.duration).trim().toLowerCase()
+  if (req.body.month !== undefined) updates.month = String(req.body.month).trim()
 
   try {
     const { data, error } = await supabaseAdmin

@@ -25,6 +25,6 @@ export function useTransactions() {
     addTransaction: (t: TransactionInput) => addTransaction(t),
     updateTransaction: (id: number, updates: TransactionUpdateInput) => updateTransaction(id, updates),
     deleteTransaction,
-    refetch: refetchTransactions,
+    refetch: (options?: { silent?: boolean }) => refetchTransactions(options),
   }
 }

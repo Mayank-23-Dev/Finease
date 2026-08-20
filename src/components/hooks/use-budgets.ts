@@ -25,7 +25,7 @@ export function useBudgets() {
     addBudget: (input: BudgetInput) => addBudget(input),
     updateBudget: (id: string, updates: BudgetUpdateInput) => updateBudget(id, updates),
     deleteBudget,
-    refetch: refetchBudgets,
+    refetch: (options?: { silent?: boolean }) => refetchBudgets(options),
     selectedMonth,
     setSelectedMonth,
     totalCap,
