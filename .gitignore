@@ -69,3 +69,5 @@ temp/
 finease-backend/node_modules/
 finease-backend/dist/
 finease-backend/.env
+# PWA dev build output
+dev-dist/
